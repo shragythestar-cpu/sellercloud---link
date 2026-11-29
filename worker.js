@@ -6059,6 +6059,9 @@ async function autoshipRoute(env, url) {
       try { day.checks = await labelsChecks(env, date); } catch (e) { out.checksError = String(e?.message || e).slice(0, 300); }
       out.steps.push(["checks", Date.now() - t0]);
       out.bytes = JSON.stringify(day).length;
+      out.parts = Object.fromEntries(Object.keys(day).map((k) => [k, JSON.stringify(day[k] ?? null).length]));
+      out.lineBytes = (day.batches || [])[0] && (day.batches[0].lines || [])[0] ? JSON.stringify(day.batches[0].lines[0]) : null;
+      out.checkSample = day.checks ? JSON.stringify(Object.entries(day.checks)[0]) : null;
       out.lines = (day.batches || []).reduce((n, b) => n + (b.lines || []).length, 0);
       out.printed = (day.printed || []).length;
       out.checks = day.checks ? Object.keys(day.checks).length : null;
