@@ -6047,6 +6047,14 @@ async function autoshipRoute(env, url) {
 </script>`;
     return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
   }
+  if (api === "list") {
+    // Read only: batches uploaded between &from= and &to= (YYYY-MM-DD), without lines.
+    const from = (url.searchParams.get("from") || "").trim(), to = (url.searchParams.get("to") || "").trim();
+    if (!isDay(from) || !isDay(to)) return Response.json({ error: "add &from=YYYY-MM-DD&to=YYYY-MM-DD" }, { status: 400 });
+    const got = await labelsCall(env, "/list", { from, to });
+    const arr = Array.isArray(got) ? got : (got.batches || got.items || []);
+    return Response.json({ keys: Object.keys(got || {}), n: arr.length, batches: arr.map((b) => ({ batchId: b.batchId, date: b.date, carrier: b.carrier, labels: b.labels, uploadedAt: b.uploadedAt, fileSize: b.fileSize })) });
+  }
   if (api === "day") {
     // Read only: the day's batches (no file bytes) and, with &po=a,b, the lines of those orders.
     const date = (url.searchParams.get("date") || "").trim();
