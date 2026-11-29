@@ -6061,6 +6061,7 @@ async function autoshipRoute(env, url) {
       out.bytes = JSON.stringify(day).length;
       out.parts = Object.fromEntries(Object.keys(day).map((k) => [k, JSON.stringify(day[k] ?? null).length]));
       out.lineBytes = (day.batches || [])[0] && (day.batches[0].lines || [])[0] ? JSON.stringify(day.batches[0].lines[0]) : null;
+      if (day.checks) { const by = {}; for (const c of Object.values(day.checks)) { const h = String(c.at || "").slice(0, 15); by[h] = (by[h] || 0) + 1; } out.checksByTenMin = by; out.checkNameBytes = Object.values(day.checks).reduce((n, c) => n + String(c.title || "").length + (c.items || []).reduce((m, i) => m + String(i.name || "").length, 0), 0); }
       out.checkSample = day.checks ? JSON.stringify(Object.entries(day.checks)[0]) : null;
       out.lines = (day.batches || []).reduce((n, b) => n + (b.lines || []).length, 0);
       out.printed = (day.printed || []).length;
