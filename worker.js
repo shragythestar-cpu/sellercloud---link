@@ -4853,6 +4853,22 @@ async function labelsPhoto(env, sku, fresh = false) {
   if (env.TOKEN_KV) await env.TOKEN_KV.put(ck, photo || "", { expirationTtl: photo ? 7 * 86400 : 3600 });
   return { sku, url: photo, tried };
 }
+// Nov 29: a busy day's checks made the Hub's day load too big to arrive (the page went blank mid-print).
+// The day load only sends what the FBM tab reads: batchId, pkg, tracking and labelSku aren't read from a check
+// (the key and the package carry them), and a plain good single-item check's title and item name are never shown
+// or printed (slips print only for aside, fixed and mixed packages). Stored checks are unchanged.
+function labelsSlimChecks(checks) {
+  if (!checks || typeof checks !== "object") return checks;
+  const out = {};
+  for (const [k, c] of Object.entries(checks)) {
+    if (!c || typeof c !== "object") { out[k] = c; continue; }
+    const { batchId, pkg, tracking, labelSku, ...rest } = c;
+    const plain = rest.kind === "good" && rest.good === true && !rest.aside && !rest.fixed && !rest.listed && !Array.isArray(rest.pos) && Array.isArray(rest.items) && rest.items.length === 1;
+    if (plain) { rest.title = ""; rest.items = rest.items.map((i) => ({ sku: i.sku, name: "", qty: i.qty })); }
+    out[k] = rest;
+  }
+  return out;
+}
 async function scanRoute(request, env, path, url) {
   const body = request.method === "POST" ? await request.json().catch(() => ({})) : {};
   switch (path) {
@@ -4863,7 +4879,7 @@ async function scanRoute(request, env, path, url) {
       // Each line gets scSku, the Sellercloud SKU of its product (uploads carry the product title as sku).
       try { await labelsAddScSkus(env, day, date); } catch (e) { day.scSkuError = String(e?.message || e).slice(0, 200); }
       // Labels check results (Check button), by "batchId|pkg".
-      day.checks = await labelsChecks(env, date);
+      day.checks = labelsSlimChecks(await labelsChecks(env, date));
       return json(day);
     }
     case "/labels/check": {
@@ -6056,7 +6072,7 @@ async function autoshipRoute(env, url) {
       const day = await labelsCall(env, "/day", { date }); out.steps.push(["day", Date.now() - t0]);
       try { await labelsAddScSkus(env, day, date); } catch (e) { out.scSkuError = String(e?.message || e).slice(0, 300); }
       out.steps.push(["scSkus", Date.now() - t0]);
-      try { day.checks = await labelsChecks(env, date); } catch (e) { out.checksError = String(e?.message || e).slice(0, 300); }
+      try { day.checks = labelsSlimChecks(await labelsChecks(env, date)); } catch (e) { out.checksError = String(e?.message || e).slice(0, 300); }
       out.steps.push(["checks", Date.now() - t0]);
       out.bytes = JSON.stringify(day).length;
       out.parts = Object.fromEntries(Object.keys(day).map((k) => [k, JSON.stringify(day[k] ?? null).length]));
