@@ -6047,6 +6047,26 @@ async function autoshipRoute(env, url) {
 </script>`;
     return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
   }
+  if (api === "hubday") {
+    // Read only: runs what the Hub's /labels/day runs and reports time, size and errors.
+    const date = (url.searchParams.get("date") || "").trim();
+    if (!isDay(date)) return Response.json({ error: "add &date=YYYY-MM-DD" }, { status: 400 });
+    const t0 = Date.now(), out = { date, steps: [] };
+    try {
+      const day = await labelsCall(env, "/day", { date }); out.steps.push(["day", Date.now() - t0]);
+      try { await labelsAddScSkus(env, day, date); } catch (e) { out.scSkuError = String(e?.message || e).slice(0, 300); }
+      out.steps.push(["scSkus", Date.now() - t0]);
+      try { day.checks = await labelsChecks(env, date); } catch (e) { out.checksError = String(e?.message || e).slice(0, 300); }
+      out.steps.push(["checks", Date.now() - t0]);
+      out.bytes = JSON.stringify(day).length;
+      out.lines = (day.batches || []).reduce((n, b) => n + (b.lines || []).length, 0);
+      out.printed = (day.printed || []).length;
+      out.checks = day.checks ? Object.keys(day.checks).length : null;
+      out.scSkuErrorInDay = day.scSkuError || null;
+    } catch (e) { out.error = String(e?.message || e).slice(0, 300); }
+    out.ms = Date.now() - t0;
+    return Response.json(out);
+  }
   if (api === "list") {
     // Read only: batches uploaded between &from= and &to= (YYYY-MM-DD), without lines.
     const from = (url.searchParams.get("from") || "").trim(), to = (url.searchParams.get("to") || "").trim();
