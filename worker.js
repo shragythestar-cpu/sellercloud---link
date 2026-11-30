@@ -1932,6 +1932,66 @@ async function warehouseTotals(env, sku) {
     id: Number(w.WarehouseID ?? 0), name: w.WarehouseName ?? null, physical: num(w.PhysicalQty), available: num(w.AvailableQty),
   }));
 }
+// ---- A final that isn't a kit yet must be at 0 (Nov 30, Shragy: "the final sku needs to be at 0 in order to do a kit if
+// the final sku is not a kit yet ... it has inventory in FBA you have to empty it out and then it comes back automatedly").
+// Sellercloud refuses a recipe on a product with stock ("Please remove inventory before you add new item in kit").
+// So before a final's first recipe, its stock in FBA and WFS warehouses (counts the marketplace refills on its own) is
+// taken to 0 with one adjustment each, and NOT put back. Stock in any other warehouse blocks: that's real stock.
+const MARKET_WH = /\b(FBA|WFS)\b/i;
+const SC_PUT_ALLOWED = new Set(["/Inventory/AdjustPhysicalInventory"]);
+async function scPut(env, path, body) {
+  if (!SC_PUT_ALLOWED.has(path)) throw new HttpError(500, `PUT ${path} is not allowed.`);
+  if (!assembleOn(env)) throw new HttpError(403, "Sellercloud writes are switched off.");
+  const base = await getBase(env);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const token = await getToken(env, base);
+    subrequests++; scCalls++;
+    const r = await fetch(base + path, {
+      method: "PUT",
+      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (r.status === 401 && attempt === 0) { await dropToken(env); continue; }
+    const text = await r.text();
+    if (!r.ok) throw new HttpError(502, `Sellercloud ${path} failed (${r.status}). ${text.slice(0, 300)}`);
+    return text;
+  }
+}
+const whText = (list) => list.map((w) => `${w.name || "warehouse " + w.id}: physical ${w.physical}, available ${w.available}`).join("; ");
+// Runs right before a final's FIRST recipe is sent. null = the final is at 0, go ahead; otherwise a reply to return.
+async function emptyFinalForKit(env, kit, body, state, reply, plan, tag) {
+  const rows = (await warehouseTotals(env, kit)).filter((w) => w.physical !== 0 || w.available !== 0);
+  const other = rows.filter((w) => !MARKET_WH.test(w.name || ""));
+  const market = rows.filter((w) => MARKET_WH.test(w.name || ""));
+  const rec = await recGet("finalzero", kit, body);
+  if (other.length)
+    return reply({ saved: false, error: `${kit} isn't a kit yet and has stock in ${whText(other)}. Sellercloud needs it at 0 before it can get its recipe. I only empty FBA and WFS (they refill on their own), so move this stock first, then press Run again. Nothing was broken down or assembled.`, plan });
+  if (!market.length) { if (rec) await recDel("finalzero", kit, state); return null; }
+  if (rec) {
+    if (Date.now() - (rec.at || 0) < ZERO_WAIT_MS)
+      return reply({ saved: false, continue: true, message: `Emptied ${kit} in ${rec.warehouses.map((w) => w.name).join(", ")}. Waiting for Sellercloud to show it at 0.`, plan });
+    await recDel("finalzero", kit, state);
+    return reply({ saved: false, error: `I emptied ${kit} in ${rec.warehouses.map((w) => w.name).join(", ")}, but Sellercloud still shows ${whText(market)} after 2 minutes, so I didn't set its recipe. Nothing was broken down or assembled. Check it in Sellercloud, then press Run again.`, plan });
+  }
+  const bad = market.filter((w) => w.physical === 0);
+  if (bad.length)
+    return reply({ saved: false, error: `${kit} shows available stock with no physical stock in ${whText(bad)}, so an adjustment can't bring it to 0. Check it in Sellercloud, then press Run again. Nothing was broken down or assembled.`, plan });
+  const done = [];
+  for (const w of market) {
+    try {
+      await scPut(env, "/Inventory/AdjustPhysicalInventory", {
+        WarehouseID: w.id, ProductID: kit, Qty: Math.abs(w.physical), AdjustmentType: w.physical > 0 ? 0 : 1,
+        Reason: `Emptied to set ${kit}'s first kit recipe; ${w.name || "this warehouse"} refills on its own (${tag})`,
+      });
+      done.push({ id: w.id, name: w.name || "warehouse " + w.id, qty: w.physical });
+    } catch (e) {
+      if (done.length) await recSet("finalzero", kit, { at: Date.now(), warehouses: done }, state);
+      return reply({ saved: false, error: `Couldn't empty ${kit} in ${w.name || "warehouse " + w.id}: ${e.message || e}${done.length ? ` Already emptied: ${done.map((d) => `${d.name} (${d.qty})`).join(", ")}.` : ""} Its recipe wasn't set. Nothing was broken down or assembled.`, plan });
+    }
+  }
+  await recSet("finalzero", kit, { at: Date.now(), warehouses: done }, state);
+  return reply({ saved: false, continue: true, message: `Took ${kit} to 0 in ${done.map((d) => `${d.name} (${d.qty})`).join(", ")} so it can get its recipe. That count refills on its own; I don't put it back.`, plan });
+}
 async function binQtyOf(env, sku, bin) {
   return ((await productBins(env, sku)).bins.find((b) => b.bin.toLowerCase() === bin.toLowerCase()) || {}).qty || 0;
 }
@@ -2613,6 +2673,7 @@ async function mixSetupStep(env, body) {
       if (e.ok) return reply({ saved: false, continue: true, message: `Changed ${kit}'s recipe in Sellercloud (${fk.summary.replace(/^Set (the )?kit recipe (to )?/, "").replace(/\.$/, "")}).`, plan });
       if (e.error) return reply({ saved: false, critical: !!e.critical, error: `Changing ${kit}'s recipe: ${e.error} Nothing was broken down or assembled.`, plan });
     }
+    if (!change) { const z = await emptyFinalForKit(env, kit, body, state, reply, plan, tag); if (z) return z; }
     const sent = await sendKitRows(env, fk.want.parts.map((w) => ({ kit, part: w.sku, perKit: w.perKit })), change);
     if (sent.error) return reply({ saved: false, error: `${change ? "Changing" : "Setting"} ${kit}'s recipe: ${sent.error}`, plan });
     await recSet("kitjob", kit, { jobId: sent.jobId, at: Date.now(), parts: fk.want.parts, overwrite: change }, state);
@@ -3294,6 +3355,7 @@ async function setupStep(env, body) {
     if (e.ok) return reply({ saved: false, continue: true, message: `Changed ${r.kit}'s recipe in Sellercloud: ${r.change.from} → ${r.change.to} ${r.part} per kit.`, plan });
     if (e.error) return reply({ saved: false, critical: !!e.critical, error: `Changing ${r.kit}'s recipe: ${e.error} Nothing was broken down or assembled.`, plan });
   }
+  if (r.kit === plan.final.sku && !r.change) { const z = await emptyFinalForKit(env, r.kit, body, state, reply, plan, tag); if (z) return z; }
   const sent = await sendKit(env, { kit: r.kit, part: r.part, perKit: r.perKit }, !!r.change);
   if (sent.error) return reply({ saved: false, error: `${r.change ? "Changing" : "Setting"} ${r.kit}${r.change ? "'s recipe" : ""}: ${sent.error}`, plan });
   await recSet("kitjob", r.kit, { jobId: sent.jobId, at: Date.now(), part: r.part, perKit: r.perKit, overwrite: !!r.change }, state);
