@@ -5007,9 +5007,10 @@ function labelsSlimDay(day) {
 }
 // Nov 30: a day's list went blank twice when it got too big. If the day load is over LABELS_DAY_SAFE bytes, it sheds
 // text the FBM tab can do without, in steps, until it fits: (1) the item name on good, not set-aside, not fixed checks
-// of single-product packages (mixed packages keep theirs, for their packing slips); (2) product names over 120
-// characters are cut to 120 (the list shows two lines of it). Stored labels and checks are never changed.
+// of single-product packages (mixed packages keep theirs, for their packing slips); (2) only past 2.9 MB, product names
+// over 160 characters are cut to 160. Stored labels and checks are never changed.
 const LABELS_DAY_SAFE = 2_600_000;
+const LABELS_DAY_NAMES_EXTRA = 300_000;
 function labelsSkuKey(s) {
   const P = /^(temu|eaw\s*fbm|eaw\s*fba|eaw|fbm|fba|walmart|wfs|woot)(?=[\s\-_:.]|$)[\s\-_:.]*/;
   let v = String(s || "").toLowerCase().trim();
@@ -5049,8 +5050,9 @@ function labelsFitDay(day, safe = LABELS_DAY_SAFE) {
     }
     size = JSON.stringify(day).length; shed.push("checkNames");
   }
-  if (size > safe) {
-    for (const b of day.batches || []) for (const l of b.lines || []) if (l && typeof l.productName === "string" && l.productName.length > 120) l.productName = l.productName.slice(0, 120);
+  // Cutting names shows on screen, so it waits until the load is past what has loaded fine (3.1 MB on Nov 29).
+  if (size > safe + LABELS_DAY_NAMES_EXTRA) {
+    for (const b of day.batches || []) for (const l of b.lines || []) if (l && typeof l.productName === "string" && l.productName.length > 160) l.productName = l.productName.slice(0, 160);
     size = JSON.stringify(day).length; shed.push("names120");
   }
   return { size, shed };
