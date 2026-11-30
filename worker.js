@@ -3840,7 +3840,7 @@ async function handle(request, env) {
   }
   const isAssemble = p0 === "/assemble";
   const isPost = isAssemble || p0 === "/assemble/setup" || p0 === "/assemble/produce" || p0 === "/assemble/refresh" || p0 === "/assemble/clear"
-    || p0 === "/assemble/job/cancel" || p0 === "/assemble/job/ack" || p0 === "/assemble/create-product";
+    || p0 === "/assemble/job/cancel" || p0 === "/assemble/job/ack" || p0 === "/assemble/create-product" || p0 === "/assemble/ship-out";
   const okMethod = p0 === "/assemble/job" || p0 === "/assemble/plan" ? ["GET", "POST"].includes(request.method) : isPost ? request.method === "POST" : request.method === "GET";
   if (!okMethod)
     return json({ error: isPost ? `Use POST for ${p0}.` : "Only GET is allowed here." }, 405);
