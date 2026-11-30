@@ -6081,6 +6081,7 @@ async function autoshipRoute(env, url) {
       out.checkSample = day.checks ? JSON.stringify(Object.entries(day.checks)[0]) : null;
       out.lines = (day.batches || []).reduce((n, b) => n + (b.lines || []).length, 0);
       out.printed = (day.printed || []).length;
+      out.perBatch = (day.batches || []).map((b) => ({ batchId: b.batchId, labels: b.labels, printed: (day.printed || []).filter((x) => x.batchId === b.batchId).length, lastPrint: (day.printed || []).filter((x) => x.batchId === b.batchId).map((x) => x.at).sort().pop() || null }));
       out.checks = day.checks ? Object.keys(day.checks).length : null;
       out.scSkuErrorInDay = day.scSkuError || null;
     } catch (e) { out.error = String(e?.message || e).slice(0, 300); }
