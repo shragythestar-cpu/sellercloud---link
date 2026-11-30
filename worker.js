@@ -6328,6 +6328,38 @@ async function autoshipRoute(env, url) {
     if (api === "unprint" && url.searchParams.get("go") === "1" && pick.length) await labelsCall(env, "/unprinted", { items: pick.map((r) => ({ batchId: r.batchId, pkg: r.pkg })) });
     return Response.json({ wrote: api === "unprint" && url.searchParams.get("go") === "1", n: pick.length, mixed: rows.filter((r) => r.mixed).length, rows: pick.slice(0, 400) });
   }
+  if (api === "pkgs") {
+    // Read only: the day's packages (built as the Hub builds them) whose line names, SKUs or check items have &q=,
+    // with printed marks and checks. &left=1 keeps only unprinted ones.
+    const date = (url.searchParams.get("date") || "").trim();
+    const q = (url.searchParams.get("q") || "").trim().toLowerCase();
+    if (!isDay(date) || !q) return Response.json({ error: "add &date=YYYY-MM-DD&q=" }, { status: 400 });
+    const day = await labelsCall(env, "/day", { date });
+    try { await labelsAddScSkus(env, day, date); } catch {}
+    const checks = await labelsChecks(env, date);
+    const printed = new Map((day.printed || []).map((x) => [x.batchId + "|" + x.pkg, x]));
+    const rows = [];
+    for (const b of day.batches || []) {
+      const lines = (b.lines || []).map((l, i) => ({ ...l, idx: typeof l?.idx === "number" ? l.idx : i })).sort((a, c) => a.idx - c.idx);
+      const byKey = new Map(); let cur = null, curT = false;
+      for (const l of lines) {
+        const t = String(l.tracking || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+        let k;
+        if (t) { k = `t:${t}`; curT = true; } else if (!cur || curT || (Number(l.cost) || 0) > 0) { k = `i:${l.idx}`; curT = false; } else k = cur;
+        cur = k; if (!byKey.has(k)) byKey.set(k, []); byKey.get(k).push(l);
+      }
+      for (const [k, ls] of byKey) {
+        const id = b.batchId + "|" + k, c = checks[id] || null;
+        const hay = [...ls.map((l) => `${l.productName} ${l.sku} ${l.scSku}`), ...((c && c.items) || []).map((i) => `${i.sku} ${i.name}`)].join(" ").toLowerCase();
+        if (!hay.includes(q)) continue;
+        const pr = printed.get(id);
+        if (url.searchParams.get("left") === "1" && pr) continue;
+        rows.push({ id, page: ls.find((l) => l.page)?.page ?? null, po: ls.find((l) => l.orderId)?.orderId || "", lines: ls.map((l) => [String(l.scSku || l.sku).slice(0, 40), l.qty]), printed: pr ? pr.at : null,
+          check: c ? { kind: c.kind, good: c.good, fixed: !!c.fixed, aside: !!c.aside, listed: !!c.listed, shipped: !!c.shipped, at: c.at, items: (c.items || []).map((i) => i.sku + " x" + i.qty).join(" + "), reasons: c.reasons } : null });
+      }
+    }
+    return Response.json({ date, n: rows.length, left: rows.filter((r) => !r.printed).length, rows: rows.filter((r) => !r.printed || r.check?.fixed || url.searchParams.get("all") === "1").slice(0, 300) });
+  }
   if (api === "product") {
     // Read only: Sellercloud catalog products whose SKU or name has &q= (up to 50), with their short fields.
     const q = (url.searchParams.get("q") || "").trim();
