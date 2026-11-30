@@ -1937,7 +1937,12 @@ async function warehouseTotals(env, sku) {
 // Sellercloud refuses a recipe on a product with stock ("Please remove inventory before you add new item in kit").
 // So before a final's first recipe, its stock in FBA and WFS warehouses (counts the marketplace refills on its own) is
 // taken to 0 with one adjustment each, and NOT put back. Stock in any other warehouse blocks: that's real stock.
-const MARKET_WH = /\b(FBA|WFS)\b/i;
+// Which warehouses refill on their own: by id first (MARKET_WAREHOUSES, comma-separated ids; 3176 = FBA Warehouse,
+// seen Nov 30), then Sellercloud's own name for the warehouse, exactly "FBA Warehouse" or "WFS Warehouse" (the
+// Interim ones hold real stock and never count). /Inventory/Warehouses gives no names, so they come from the list.
+const marketIds = (env) => new Set(String(env.MARKET_WAREHOUSES || "3176").split(",").map((x) => x.trim()).filter(Boolean));
+const MARKET_NAMES = new Set(["fba warehouse", "wfs warehouse"]);
+const isMarketWh = (env, w) => marketIds(env).has(String(w.id)) || MARKET_NAMES.has(String(w.name || "").trim().toLowerCase());
 const SC_PUT_ALLOWED = new Set(["/Inventory/AdjustPhysicalInventory"]);
 async function scPut(env, path, body) {
   if (!SC_PUT_ALLOWED.has(path)) throw new HttpError(500, `PUT ${path} is not allowed.`);
@@ -1960,9 +1965,15 @@ async function scPut(env, path, body) {
 const whText = (list) => list.map((w) => `${w.name || "warehouse " + w.id}: physical ${w.physical}, available ${w.available}`).join("; ");
 // Runs right before a final's FIRST recipe is sent. null = the final is at 0, go ahead; otherwise a reply to return.
 async function emptyFinalForKit(env, kit, body, state, reply, plan, tag) {
-  const rows = (await warehouseTotals(env, kit)).filter((w) => w.physical !== 0 || w.available !== 0);
-  const other = rows.filter((w) => !MARKET_WH.test(w.name || ""));
-  const market = rows.filter((w) => MARKET_WH.test(w.name || ""));
+  // Sellercloud's check is on stock above 0 ("has inventory available qty"); a reserved unit can leave available at -1
+  // once physical is 0, and that's fine.
+  const rows = (await warehouseTotals(env, kit)).filter((w) => w.physical > 0 || w.available > 0);
+  if (rows.length) {
+    const info = await warehouseInfo(env, rows.map((w) => w.id)).catch(() => ({}));
+    for (const w of rows) if (!w.name) w.name = info[w.id]?.name || null;
+  }
+  const other = rows.filter((w) => !isMarketWh(env, w));
+  const market = rows.filter((w) => isMarketWh(env, w));
   const rec = await recGet("finalzero", kit, body);
   if (other.length)
     return reply({ saved: false, error: `${kit} isn't a kit yet and has stock in ${whText(other)}. Sellercloud needs it at 0 before it can get its recipe. I only empty FBA and WFS (they refill on their own), so move this stock first, then press Run again. Nothing was broken down or assembled.`, plan });
@@ -1973,14 +1984,14 @@ async function emptyFinalForKit(env, kit, body, state, reply, plan, tag) {
     await recDel("finalzero", kit, state);
     return reply({ saved: false, error: `I emptied ${kit} in ${rec.warehouses.map((w) => w.name).join(", ")}, but Sellercloud still shows ${whText(market)} after 2 minutes, so I didn't set its recipe. Nothing was broken down or assembled. Check it in Sellercloud, then press Run again.`, plan });
   }
-  const bad = market.filter((w) => w.physical === 0);
+  const bad = market.filter((w) => !(w.physical > 0));
   if (bad.length)
     return reply({ saved: false, error: `${kit} shows available stock with no physical stock in ${whText(bad)}, so an adjustment can't bring it to 0. Check it in Sellercloud, then press Run again. Nothing was broken down or assembled.`, plan });
   const done = [];
   for (const w of market) {
     try {
       await scPut(env, "/Inventory/AdjustPhysicalInventory", {
-        WarehouseID: w.id, ProductID: kit, Qty: Math.abs(w.physical), AdjustmentType: w.physical > 0 ? 0 : 1,
+        WarehouseID: w.id, ProductID: kit, Qty: w.physical, AdjustmentType: 0,
         Reason: `Emptied to set ${kit}'s first kit recipe; ${w.name || "this warehouse"} refills on its own (${tag})`,
       });
       done.push({ id: w.id, name: w.name || "warehouse " + w.id, qty: w.physical });
