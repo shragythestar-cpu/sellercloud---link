@@ -4887,6 +4887,56 @@ function labelsSlimDay(day) {
   }
   return day;
 }
+// Nov 30: a day's list went blank twice when it got too big. If the day load is over LABELS_DAY_SAFE bytes, it sheds
+// text the FBM tab can do without, in steps, until it fits: (1) the item name on good, not set-aside, not fixed checks
+// of single-product packages (mixed packages keep theirs, for their packing slips); (2) product names over 120
+// characters are cut to 120 (the list shows two lines of it). Stored labels and checks are never changed.
+const LABELS_DAY_SAFE = 2_600_000;
+function labelsSkuKey(s) {
+  const P = /^(temu|eaw\s*fbm|eaw\s*fba|eaw|fbm|fba|walmart|wfs|woot)(?=[\s\-_:.]|$)[\s\-_:.]*/;
+  let v = String(s || "").toLowerCase().trim();
+  v = v.replace(P, ""); v = v.replace(P, "");
+  return v.replace(/[^a-z0-9]/g, "");
+}
+// Same packages as the Hub builds: a line with tracking starts (or joins) "t:TRACKING"; a line without tracking joins
+// the line before it unless that one had tracking, there is none, or it has a cost, then it starts "i:IDX".
+function labelsMixedKeys(day) {
+  const mixed = new Set();
+  for (const b of (day && day.batches) || []) {
+    const lines = (b.lines || []).map((l, i) => ({ l, idx: typeof l?.idx === "number" ? l.idx : i })).sort((a, b2) => a.idx - b2.idx);
+    const keys = new Map();
+    let cur = null, curT = false;
+    for (const { l, idx } of lines) {
+      const t = String(l?.tracking || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+      let k;
+      if (t) { k = `t:${t}`; curT = true; }
+      else if (!cur || curT || (Number(l?.cost) || 0) > 0) { k = `i:${idx}`; curT = false; }
+      else k = cur;
+      cur = k;
+      if (!keys.has(k)) keys.set(k, new Set());
+      keys.get(k).add(labelsSkuKey(l?.scSku || l?.sku));
+    }
+    for (const [k, set] of keys) if (set.size > 1) mixed.add(`${b.batchId}|${k}`);
+  }
+  return mixed;
+}
+function labelsFitDay(day, safe = LABELS_DAY_SAFE) {
+  let size = JSON.stringify(day).length;
+  const shed = [];
+  if (size > safe && day.checks && typeof day.checks === "object") {
+    const mixed = labelsMixedKeys(day);
+    for (const [k, c] of Object.entries(day.checks)) {
+      if (!c || typeof c !== "object" || c.good !== true || c.aside || c.fixed || c.listed || mixed.has(k)) continue;
+      if (Array.isArray(c.items) && c.items.length === 1 && c.items[0] && c.items[0].name) c.items = [{ ...c.items[0], name: "" }];
+    }
+    size = JSON.stringify(day).length; shed.push("checkNames");
+  }
+  if (size > safe) {
+    for (const b of day.batches || []) for (const l of b.lines || []) if (l && typeof l.productName === "string" && l.productName.length > 120) l.productName = l.productName.slice(0, 120);
+    size = JSON.stringify(day).length; shed.push("names120");
+  }
+  return { size, shed };
+}
 async function scanRoute(request, env, path, url) {
   const body = request.method === "POST" ? await request.json().catch(() => ({})) : {};
   switch (path) {
@@ -4898,7 +4948,9 @@ async function scanRoute(request, env, path, url) {
       try { await labelsAddScSkus(env, day, date); } catch (e) { day.scSkuError = String(e?.message || e).slice(0, 200); }
       // Labels check results (Check button), by "batchId|pkg".
       day.checks = labelsSlimChecks(await labelsChecks(env, date));
-      return json(labelsSlimDay(day));
+      labelsSlimDay(day);
+      try { labelsFitDay(day); } catch {}
+      return json(day);
     }
     case "/labels/check": {
       // Read only in Sellercloud: checks the given label packages (or all of the day's) and keeps the results.
@@ -6093,7 +6145,10 @@ async function autoshipRoute(env, url) {
       try { day.checks = labelsSlimChecks(await labelsChecks(env, date)); } catch (e) { out.checksError = String(e?.message || e).slice(0, 300); }
       out.steps.push(["checks", Date.now() - t0]);
       labelsSlimDay(day);
+      out.bytesBeforeFit = JSON.stringify(day).length;
+      if (url.searchParams.get("fit") !== "0") out.fit = labelsFitDay(day, Number(url.searchParams.get("safe")) || LABELS_DAY_SAFE);
       out.bytes = JSON.stringify(day).length;
+      out.mixedPkgs = labelsMixedKeys(day).size;
       out.parts = Object.fromEntries(Object.keys(day).map((k) => [k, JSON.stringify(day[k] ?? null).length]));
       out.lineBytes = (day.batches || [])[0] && (day.batches[0].lines || [])[0] ? JSON.stringify(day.batches[0].lines[0]) : null;
       if (day.checks) { const by = {}; for (const c of Object.values(day.checks)) { const h = String(c.at || "").slice(0, 15); by[h] = (by[h] || 0) + 1; } out.checksByTenMin = by; out.checkNameBytes = Object.values(day.checks).reduce((n, c) => n + String(c.title || "").length + (c.items || []).reduce((m, i) => m + String(i.name || "").length, 0), 0); }
