@@ -4865,9 +4865,27 @@ function labelsSlimChecks(checks) {
     const { batchId, pkg, tracking, labelSku, ...rest } = c;
     const plain = rest.kind === "good" && rest.good === true && !rest.aside && !rest.fixed && !rest.listed && !Array.isArray(rest.pos) && Array.isArray(rest.items) && rest.items.length === 1;
     if (plain) { rest.title = ""; rest.items = rest.items.map((i) => ({ sku: i.sku, name: "", qty: i.qty })); }
+    // Nov 30: the title is shown only on set-aside and fixed rows; false flags and empty reasons are the Hub's defaults.
+    if (!rest.aside && !rest.fixed) rest.title = "";
+    for (const f of ["aside", "listed", "fixed", "shipped", "good"]) if (rest[f] === false) delete rest[f];
+    if (Array.isArray(rest.reasons) && !rest.reasons.length) delete rest.reasons;
     out[k] = rest;
   }
   return out;
+}
+// Nov 30: the day load grew past what loaded fine on Nov 29. A line's sku (a cut copy of its product name) is read
+// only when the line has no scSku or no product name, and service is never read by the FBM tab. Stored lines are unchanged.
+function labelsSlimDay(day) {
+  for (const b of (day && day.batches) || []) {
+    if (!Array.isArray(b.lines)) continue;
+    b.lines = b.lines.map((l) => {
+      if (!l || typeof l !== "object") return l;
+      const { service, ...rest } = l;
+      if (rest.scSku && rest.productName) rest.sku = "";
+      return rest;
+    });
+  }
+  return day;
 }
 async function scanRoute(request, env, path, url) {
   const body = request.method === "POST" ? await request.json().catch(() => ({})) : {};
@@ -4880,7 +4898,7 @@ async function scanRoute(request, env, path, url) {
       try { await labelsAddScSkus(env, day, date); } catch (e) { day.scSkuError = String(e?.message || e).slice(0, 200); }
       // Labels check results (Check button), by "batchId|pkg".
       day.checks = labelsSlimChecks(await labelsChecks(env, date));
-      return json(day);
+      return json(labelsSlimDay(day));
     }
     case "/labels/check": {
       // Read only in Sellercloud: checks the given label packages (or all of the day's) and keeps the results.
@@ -6074,6 +6092,7 @@ async function autoshipRoute(env, url) {
       out.steps.push(["scSkus", Date.now() - t0]);
       try { day.checks = labelsSlimChecks(await labelsChecks(env, date)); } catch (e) { out.checksError = String(e?.message || e).slice(0, 300); }
       out.steps.push(["checks", Date.now() - t0]);
+      labelsSlimDay(day);
       out.bytes = JSON.stringify(day).length;
       out.parts = Object.fromEntries(Object.keys(day).map((k) => [k, JSON.stringify(day[k] ?? null).length]));
       out.lineBytes = (day.batches || [])[0] && (day.batches[0].lines || [])[0] ? JSON.stringify(day.batches[0].lines[0]) : null;
