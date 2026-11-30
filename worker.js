@@ -1932,6 +1932,40 @@ async function warehouseTotals(env, sku) {
     id: Number(w.WarehouseID ?? 0), name: w.WarehouseName ?? null, physical: num(w.PhysicalQty), available: num(w.AvailableQty),
   }));
 }
+// Mark shipped (FBA Portal): take this card's kits of its final SKU out of FBA_manual_import. Once per card.
+async function shipOut(env, body) {
+  if (!assembleOn(env)) throw new HttpError(403, "Sellercloud writes are switched off.");
+  if (!RUN_KV) throw needKv();
+  const itemId = String(body.itemId || "").trim(), sku = String(body.sku || "").trim();
+  const qty = Number(body.qty), by = String(body.by || "").slice(0, 80) || null;
+  if (!itemId) throw new HttpError(400, "itemId is needed.");
+  if (!sku) throw new HttpError(400, "This card has no final SKU, so I can't tell what to take out of the FBA bin.");
+  if (!Number.isInteger(qty) || qty < 1) throw new HttpError(400, "This card has no kit qty, so I can't tell how many to take out of the FBA bin.");
+  const prior = await readRec("shipout", itemId);
+  if (prior?.done) return { ok: true, already: true, ...prior };
+  if (await isLocked("shipoutcall", itemId)) throw new HttpError(409, "Still taking this card's kits out of the FBA bin. Try again in a minute.");
+  await lock("shipoutcall", itemId, 120);
+  try {
+    const bin = await realBin(env, String(env.FBA_BIN || "FBA_manual_import").trim(), "FBA");
+    const before = prior?.sku === sku ? prior.taken || 0 : 0; // a try that stopped halfway: take only the rest
+    const inBin = await binQtyOf(env, sku, bin);
+    const take = Math.max(0, Math.min(qty - before, inBin));
+    const rec = { sku, bin, qty, inBin, taken: before, at: Date.now(), by };
+    if (take > 0) {
+      const why = `Shipped (${String(body.channel || "FBA").slice(0, 20)}): monday item ${itemId.slice(0, 40)}${by ? ", " + by : ""}`;
+      const a = await adjustBinBy(env, sku, bin, -take, why);
+      if (!a.ok) {
+        const got = Math.max(0, a.before - a.after);
+        if (got > 0) await putRec("shipout", itemId, { ...rec, taken: before + got });
+        throw new HttpError(502, `Couldn't take ${take} ${sku} out of bin ${bin}${a.error ? ": " + a.error : ""}. Sellercloud shows ${a.after} there now. The card stays as it was.`);
+      }
+      rec.taken = before + take;
+    }
+    rec.done = true;
+    await putRec("shipout", itemId, rec);
+    return { ok: true, ...rec, short: rec.taken < qty };
+  } finally { await unlock("shipoutcall", itemId); }
+}
 // ---- A final that isn't a kit yet must be at 0 (Nov 30, Shragy: "the final sku needs to be at 0 in order to do a kit if
 // the final sku is not a kit yet ... it has inventory in FBA you have to empty it out and then it comes back automatedly").
 // Sellercloud refuses a recipe on a product with stock ("Please remove inventory before you add new item in kit").
@@ -4078,6 +4112,17 @@ async function handle(request, env) {
       plan.savedStepsWork = await cacheWorks();
       plan.features = SPLIT_FEATURES;
       return json(plan);
+    }
+
+    case "/assemble/ship-out": {
+      // Nov 30, Shragy: "when ever a kit goes to amazon and its marked shipped in the system then empty out the
+      // inventory in the warehouse which would be the FBA manual kit". The Hub calls this on Mark shipped in the FBA
+      // Portal (Amazon and WFS kits): that card's kit qty of its final SKU comes out of FBA_manual_import, once per
+      // card, capped at what the bin holds. Moving the card back puts nothing back (his "no").
+      if (request.method !== "POST") return json({ error: "Use POST." }, 405);
+      let body = {};
+      try { body = (await request.json()) || {}; } catch {}
+      return json(await shipOut(env, body));
     }
 
     case "/assemble/clear": {
