@@ -4786,7 +4786,8 @@ async function labelsRoute(request, env, path, url) {
       const { from, to } = labelsRange(url);
       const groupBy = (url.searchParams.get("groupBy") || "day").toLowerCase();
       if (!["day", "week", "month"].includes(groupBy)) return json({ error: "groupBy is day, week or month." }, 400);
-      return json(await labelsCall(env, "/stats", { from, to, groupBy, carrier: labelsCarrierParam(url) }));
+      return json(await labelsCall(env, "/stats", { from, to, groupBy, carrier: labelsCarrierParam(url),
+        ...(url.searchParams.get("raw") === "1" ? {} : { skuMap: await labelsTitleMap(env) }) }));
     }
   }
   return json({ error: "Not found." }, 404);
@@ -4861,6 +4862,9 @@ function labelsBaseSku(sku) {
   return String(sku || "").replace(/^\s*(temu|eaw\s*fbm|eaw\s*fba|eaw|fbm|fba|walmart|wfs|woot)\s*[-_:.]\s*/i, "").trim();
 }
 const LABELS_TITLE_KEY = "labels:titlesku:v1";
+async function labelsTitleMap(env) {
+  try { return JSON.parse((env.TOKEN_KV && (await env.TOKEN_KV.get(LABELS_TITLE_KEY))) || "{}") || {}; } catch { return {}; }
+}
 const labelsTitle = (t) => String(t || "").trim().toLowerCase().replace(/\s+/g, " ").slice(0, 200);
 // Read-only. Learns product title -> Sellercloud SKU from one Sellercloud order per title (kept in KV, so only new titles
 // cost a lookup), then sets line.scSku on every line of the day. A title that can't be resolved is retried the next day.
@@ -5038,6 +5042,43 @@ function labelsMixedKeys(day) {
     for (const [k, set] of keys) if (set.size > 1) mixed.add(`${b.batchId}|${k}`);
   }
   return mixed;
+}
+// Nov 30 (Shragy, on Ship > Labels "Shipped per product" showing 533 products: "we dont sell 533 products?"). The
+// label file's "sku" is the Temu listing title, so one product with several titles became several rows. Each line now
+// counts under its Sellercloud SKU: the SKU Check found on that package's order when it holds one product, else the
+// SKU learned for the title (labelsAddScSkus), else the title as before. Units, labels and spend stay each line's own.
+function labelsStatsProducts(batches, linesBy, checks, skuMap, keep) {
+  const prods = new Map();
+  for (const b of batches) {
+    const ls = linesBy.get(b.batch_id) || [];
+    let cur = null, curT = false;
+    ls.forEach((l, i) => {
+      const t = String(l?.tracking || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+      let k;
+      if (t) { k = `t:${t}`; curT = true; }
+      else if (!cur || curT || (Number(l?.cost) || 0) > 0) { k = `i:${i}`; curT = false; }
+      else k = cur;
+      cur = k;
+      if (keep && !keep(b, i)) return;
+      const c = checks.get(`${b.date}|${b.batch_id}|${k}`);
+      const it = c && Array.isArray(c.items) && c.items.length === 1 ? c.items[0] : null;
+      let sku = it && lRealSku(it.sku) ? String(it.sku).trim() : "";
+      if (!sku) { const v = skuMap[labelsTitle(l.sku)]; sku = typeof v === "string" && v && !v.startsWith("?") && lRealSku(v) ? v.trim() : ""; }
+      const matched = !!sku;
+      if (!sku) sku = String(l.sku || "").trim();
+      const key = sku.toLowerCase();
+      const q = prods.get(key) || { sku, productName: "", units: 0, labels: 0, spend: 0, matched, names: new Map() };
+      const name = String(l.productName || it?.name || "").trim();
+      if (name) q.names.set(name, (q.names.get(name) || 0) + (l.qty || 0) + 1);
+      q.units += l.qty || 0; q.labels++; q.spend += l.cost || 0;
+      prods.set(key, q);
+    });
+  }
+  return [...prods.values()].map((q) => {
+    let best = "", n = -1;
+    for (const [name, c] of q.names) if (c > n || (c === n && name < best)) { best = name; n = c; }
+    return { sku: q.sku, productName: best, units: q.units, labels: q.labels, spend: q.spend };
+  }).sort((a, b) => b.units - a.units || (a.sku < b.sku ? -1 : 1));
 }
 function labelsFitDay(day, safe = LABELS_DAY_SAFE) {
   let size = JSON.stringify(day).length;
@@ -5404,6 +5445,15 @@ export class LabelStore {
         totals.spend = fil.totals.spend; totals.labels = fil.totals.labels; totals.units = fil.totals.units; totals.batches = fil.totals.batches;
         per.clear(); for (const [k, v] of [...fil.per.entries()].sort()) per.set(k, v);
         products = [...fil.products.values()].sort((a, b) => b.units - a.units || (a.sku < b.sku ? -1 : 1));
+      }
+      if (body.skuMap && typeof body.skuMap === "object") {
+        const checks = new Map();
+        for (const r of this.sql.exec("SELECT date, id, v FROM checks WHERE date >= ? AND date <= ?", from, to).toArray()) {
+          try { checks.set(`${r.date}|${r.id}`, JSON.parse(r.v)); } catch {}
+        }
+        const lineCarriers = new Map();
+        if (only) for (const b of brows) lineCarriers.set(b.batch_id, carrierInfo(b.carrier, blines.get(b.batch_id)).lineCarriers);
+        products = labelsStatsProducts(brows, blines, checks, body.skuMap, only ? (b, i) => (lineCarriers.get(b.batch_id) || [])[i] === only : null);
       }
       totals.spend = r2(totals.spend);
       return out({ totals, periods: [...per.values()].map((p) => ({ ...p, spend: r2(p.spend) })),
@@ -6329,6 +6379,18 @@ async function autoshipRoute(env, url) {
     const pick = rows.filter((r) => only !== "mixed" || r.mixed);
     if (api === "unprint" && url.searchParams.get("go") === "1" && pick.length) await labelsCall(env, "/unprinted", { items: pick.map((r) => ({ batchId: r.batchId, pkg: r.pkg })) });
     return Response.json({ wrote: api === "unprint" && url.searchParams.get("go") === "1", n: pick.length, mixed: rows.filter((r) => r.mixed).length, rows: pick.slice(0, 400) });
+  }
+  if (api === "stats") {
+    // Read only: the Ship > Labels per-product table, grouped by Sellercloud SKU (&raw=1: by the label file's title, as before).
+    const from = (url.searchParams.get("from") || "2000-01-01").trim(), to = (url.searchParams.get("to") || "2099-12-31").trim();
+    const raw = url.searchParams.get("raw") === "1";
+    const r = await labelsCall(env, "/stats", { from, to, groupBy: "month", ...(raw ? {} : { skuMap: await labelsTitleMap(env) }) });
+    const ps = r.products || [];
+    const top = Number(url.searchParams.get("top") || 40);
+    return Response.json({ from, to, raw, totals: r.totals, products: ps.length, sumUnits: ps.reduce((a, p) => a + p.units, 0),
+      sumLabels: ps.reduce((a, p) => a + p.labels, 0), sumSpend: Math.round(ps.reduce((a, p) => a + p.spend, 0) * 100) / 100,
+      rows: ps.slice(0, top).map((p) => [p.sku, p.units, p.labels, p.spend, String(p.productName).slice(0, 60)]),
+      tail: ps.slice(top).map((p) => [p.sku, p.units, String(p.productName).slice(0, 50)]) });
   }
   if (api === "pkgs") {
     // Read only: the day's packages (built as the Hub builds them) whose line names, SKUs or check items have &q=,
