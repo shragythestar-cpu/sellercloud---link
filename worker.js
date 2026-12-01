@@ -6020,7 +6020,9 @@ async function labelsCheckRun(env, date, opts = {}) {
       labelQty, tracking: String(p.lines.find((l) => autoshipNorm(l.tracking))?.tracking || "").trim(), carrier: autoshipCarrier(p.lines[0]?.carrier || p.carrier), service: String(p.lines[0]?.service || "").slice(0, 60),
       good: false, kind: "", shipped: false, reasons: [], items: [], scId: null, at };
     const other = (t) => { r.reasons.push(t); r.kind = "other"; };
-    if (orders.length === 1 && !asked.has(orders[0])) { unchecked.push(id); continue; }
+    // Dec 1 (Shragy: "it should run every single order before finishing"): a package whose orders weren't all asked
+    // before time ran out is handed back as unchecked (one label for several orders included), never judged half read.
+    if (orders.length && orders.some((x) => !asked.has(x))) { unchecked.push(id); continue; }
     if (!orders.length) other("no Temu order number on this label");
     else if (orders.length > 1) other("one label for " + orders.length + " orders");
     const o = orders.length === 1 ? sc.get(orders[0]) : null;
