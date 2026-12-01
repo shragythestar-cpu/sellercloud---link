@@ -5936,6 +5936,7 @@ async function labelsCheckRun(env, date, opts = {}) {
   const wantSet = opts.want ? new Set(opts.want.map((x) => x.batchId + "|" + x.pkg)) : null;
   let todo = all.filter((p) => (!wantSet || wantSet.has(p.batchId + "|" + p.pkg)) && (!opts.batchId || p.batchId === opts.batchId));
   if (opts.onlyNew) todo = todo.filter((p) => !stored[p.batchId + "|" + p.pkg]);
+  if (opts.multi) todo = todo.filter((p) => p.lines.length > 1 || ((stored[p.batchId + "|" + p.pkg] || {}).items || []).length > 1);
   if (opts.title) todo = todo.filter((p) => !p.lines.some((l) => labelsTitle(l.sku) !== labelsTitle(p.lines[0]?.sku)) && String(p.lines[0]?.productName || p.lines[0]?.sku || "").toLowerCase().includes(opts.title.toLowerCase()));
   const ids = [...new Set(todo.flatMap((p) => p.lines.map((l) => String(l.orderId || "").trim())).filter(Boolean))];
   const sc = new Map(); const asked = new Set(); let partial = false;
@@ -6511,7 +6512,7 @@ async function autoshipRoute(env, url) {
     // Read only: run the labels check for a day (optionally one batch, optionally only labels not checked yet).
     const date = (url.searchParams.get("date") || "").trim();
     if (!isDay(date)) return Response.json({ error: "add &date=YYYY-MM-DD" }, { status: 400 });
-    const r = url.searchParams.get("dry") === "1" ? { results: [], partial: false, unchecked: [] } : await labelsCheckRun(env, date, { batchId: url.searchParams.get("batch") || "", onlyNew: url.searchParams.get("new") === "1", title: (url.searchParams.get("title") || "").trim().slice(0, 80) });
+    const r = url.searchParams.get("dry") === "1" ? { results: [], partial: false, unchecked: [] } : await labelsCheckRun(env, date, { batchId: url.searchParams.get("batch") || "", onlyNew: url.searchParams.get("new") === "1", multi: url.searchParams.get("multi") === "1", title: (url.searchParams.get("title") || "").trim().slice(0, 80) });
     const stored = await labelsChecks(env, date);
     const vals = Object.values(stored);
     const count = (f) => vals.filter(f).length;
@@ -6519,6 +6520,8 @@ async function autoshipRoute(env, url) {
     return Response.json({ ran: r.results.length, ranGood: ranGood.length, ranShipped: r.results.filter((x) => x.shipped).length, partial: r.partial, unchecked: r.unchecked.length,
       ranBad: url.searchParams.get("title") ? r.results.filter((x) => !x.good).map((x) => [x.po, x.kind, x.reasons.join(" / ").slice(0, 160)]) : undefined,
       stored: { total: vals.length, good: count((x) => x.good), notGood: count((x) => !x.good), wrong: count((x) => x.kind === "wrong"), mixed: count((x) => x.kind === "mixed"), other: count((x) => x.kind === "other"), shipped: count((x) => x.shipped) },
+      held: vals.filter((x) => x.hold && x.hold.length).length,
+      heldList: url.searchParams.get("held") === "1" ? vals.filter((x) => x.hold && x.hold.length).map((x) => [x.po, x.kind, x.hold.join(" / ").slice(0, 200)]) : undefined,
       notInSc: url.searchParams.get("list") === "1" ? vals.filter((x) => x.notInSc).map((x) => [x.id, x.po, x.good, x.kind, String(x.title || "").slice(0, 60), x.labelQty]) : undefined,
       bad: url.searchParams.get("list") === "1" ? vals.filter((x) => !x.good).map((x) => [x.id, x.po, x.kind, x.reasons.join(" / ").slice(0, 160), x.items.map((i) => i.sku + " x" + i.qty).join(" + ")]) : undefined });
   }
