@@ -6545,6 +6545,26 @@ async function autoshipRoute(env, url) {
     const found = new Map((data.Items || []).map((o) => [String(o.OrderSourceOrderID || "").trim(), o]));
     return Response.json({ orders: pos.map((po) => { const o = found.get(po); return o ? [po, o.ID, o.ShippingStatus, (o.Items || o.OrderItems || []).map((i) => String(i.ProductID || i.SKU) + " x" + (i.Qty ?? i.Quantity)).join(" + ")] : [po, null]; }) });
   }
+  if (api === "checkslice") {
+    // Read only in Sellercloud (writes stored checks, as the Hub's Check all does): checks the day's packages
+    // from position "from", "size" of them, the same way one Hub Check all call does, to test it reaches them all.
+    const date = (url.searchParams.get("date") || "").trim();
+    if (!isDay(date)) return Response.json({ error: "add &date=YYYY-MM-DD" }, { status: 400 });
+    const from = Math.max(0, Number(url.searchParams.get("from")) || 0);
+    const size = Math.min(600, Math.max(1, Number(url.searchParams.get("size")) || 200));
+    const day = await labelsCall(env, "/day", { date });
+    const ids = [];
+    for (const b of day.batches || []) for (const [pkg] of labelsPackages(b)) ids.push({ batchId: b.batchId, pkg });
+    const want = ids.slice(from, from + size);
+    if (!want.length) return Response.json({ total: ids.length, from, asked: 0 });
+    deadline = Date.now() + 25_000;
+    const t0 = Date.now();
+    const r = await labelsCheckRun(env, date, { want });
+    const got = new Set(r.results.map((x) => x.id));
+    const missing = want.map((x) => x.batchId + "|" + x.pkg).filter((id) => !got.has(id) && !r.unchecked.includes(id));
+    return Response.json({ total: ids.length, from, asked: want.length, checked: r.results.length, good: r.results.filter((x) => x.good).length,
+      unchecked: r.unchecked.length, missing: missing.length, missingIds: missing.slice(0, 20), partial: r.partial, ms: Date.now() - t0 });
+  }
   if (api === "check") {
     // Read only: run the labels check for a day (optionally one batch, optionally only labels not checked yet).
     const date = (url.searchParams.get("date") || "").trim();
