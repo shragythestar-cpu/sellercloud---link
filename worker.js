@@ -5907,6 +5907,36 @@ async function labelsSaveLinks(env, links) {
 // A Sellercloud order's products, one line per product with its qty. Dec 1 (Shragy: a slip read "UNKNOWN 4 x" the
 // 2 lb Reese's mix): Sellercloud gives every product it can't map the SKU UNKNOWN, so lines were merged by SKU into one
 // UNKNOWN line with the first name and the summed qty. An UNKNOWN line is now kept apart by its own name.
+// Dec 1: Temu's own lines of a package (from the label file), one per product title, qty summed.
+function labelsTemuLines(lines) {
+  const tm = new Map();
+  for (const l of lines || []) {
+    const k = labelsTitle(l.sku || l.productName || "");
+    const prev = tm.get(k);
+    if (prev) prev.qty += Number(l.qty) || 0;
+    else tm.set(k, { name: String(l.productName || l.sku || "").slice(0, 200), qty: Number(l.qty) || 0, sku: lRealSku(l.scSku) ? String(l.scSku) : "" });
+  }
+  return [...tm.values()];
+}
+// Dec 1: why a mixed slip (items, Sellercloud's lines) must be held against Temu's lines; [] when it matches exactly.
+function labelsSlipHold(temu, items) {
+  const hold = [];
+  const sum = (a) => a.reduce((t, x) => t + (Number(x.qty) || 0), 0);
+  if (!items.length) { hold.push("Sellercloud has no products for this order"); return hold; }
+  if (temu.length !== items.length) hold.push(`Temu lists ${temu.length} products, Sellercloud has ${items.length}`);
+  if (sum(temu) !== sum(items)) hold.push(`Temu has ${sum(temu)} units, Sellercloud has ${sum(items)}`);
+  const qs = (a) => a.map((x) => Number(x.qty) || 0).sort((x, y) => x - y).join(",");
+  if (temu.length === items.length && qs(temu) !== qs(items)) hold.push("the quantities on Temu and Sellercloud differ");
+  for (const t of temu) {
+    if (!t.sku) continue;
+    const it = items.find((i) => i.sku === t.sku);
+    if (!it) hold.push(`Temu has ${t.qty} x ${t.sku}, Sellercloud doesn't list it`);
+    else if (it.qty !== t.qty) hold.push(`${t.sku}: Temu ${t.qty}, Sellercloud ${it.qty}`);
+  }
+  const unk = items.filter((i) => !lRealSku(i.sku)).length;
+  if (unk) hold.push(`Sellercloud doesn't know ${unk} ${unk === 1 ? "product" : "products"} (UNKNOWN): check by name`);
+  return hold;
+}
 const labelsItemKey = (it) => (lRealSku(it.sku) ? it.sku : "UNKNOWN|" + labelsTitle(it.name || ""));
 function labelsOrderItems(o) {
   const m = new Map();
@@ -6063,32 +6093,9 @@ async function labelsCheckRun(env, date, opts = {}) {
     // Anything else puts the order on hold (r.hold): the Hub doesn't print it with the other mixed orders and shows it
     // as "Check this order" until someone looks at it. Judging good/not good is unchanged.
     if (r.items.length > 1 || p.lines.length > 1 || orders.length > 1) {
-      const tm = new Map();
-      for (const l of p.lines) {
-        const k = labelsTitle(l.sku || l.productName || "");
-        const prev = tm.get(k);
-        if (prev) prev.qty += Number(l.qty) || 0;
-        else tm.set(k, { name: String(l.productName || l.sku || "").slice(0, 200), qty: Number(l.qty) || 0, sku: lRealSku(l.scSku) ? String(l.scSku) : "" });
-      }
-      const temu = [...tm.values()];
+      const temu = labelsTemuLines(p.lines);
       r.temu = temu.slice(0, 30);
-      const hold = [];
-      const sum = (a) => a.reduce((t, x) => t + (Number(x.qty) || 0), 0);
-      if (!r.items.length) hold.push("Sellercloud has no products for this order");
-      else {
-        if (temu.length !== r.items.length) hold.push(`Temu lists ${temu.length} products, Sellercloud has ${r.items.length}`);
-        if (sum(temu) !== sum(r.items)) hold.push(`Temu has ${sum(temu)} units, Sellercloud has ${sum(r.items)}`);
-        const qs = (a) => a.map((x) => Number(x.qty) || 0).sort((x, y) => x - y).join(",");
-        if (temu.length === r.items.length && qs(temu) !== qs(r.items)) hold.push("the quantities on Temu and Sellercloud differ");
-        for (const t of temu) {
-          if (!t.sku) continue;
-          const it = r.items.find((i) => i.sku === t.sku);
-          if (!it) hold.push(`Temu has ${t.qty} x ${t.sku}, Sellercloud doesn't list it`);
-          else if (it.qty !== t.qty) hold.push(`${t.sku}: Temu ${t.qty}, Sellercloud ${it.qty}`);
-        }
-        const unk = r.items.filter((i) => !lRealSku(i.sku)).length;
-        if (unk) hold.push(`Sellercloud doesn't know ${unk} ${unk === 1 ? "product" : "products"} (UNKNOWN): check by name`);
-      }
+      const hold = labelsSlipHold(temu, r.items);
       if (hold.length) r.hold = hold.slice(0, 8);
     }
     r.good = r.reasons.length === 0;
@@ -6465,6 +6472,34 @@ async function autoshipRoute(env, url) {
       }
     }
     return Response.json({ date, n: rows.length, left: rows.filter((r) => !r.printed).length, rows: rows.filter((r) => !r.printed || r.check?.fixed || url.searchParams.get("all") === "1").slice(0, 300) });
+  }
+  if (api === "slipproof") {
+    // Read only (Dec 1, Shragy: "how could it be that it didn't catch the real issues"): for &pos= (comma list), each
+    // package's Temu lines, the slip lines now and their hold, and the slip as it was built before the Dec 1 fix (every
+    // UNKNOWN product merged into one line) with the hold the new check gives it.
+    const date = (url.searchParams.get("date") || "").trim();
+    const want = (url.searchParams.get("pos") || "").split(",").map((x) => x.trim().replace(/^PO-211-/, "")).filter(Boolean);
+    if (!isDay(date) || !want.length) return Response.json({ error: "add &date=YYYY-MM-DD&pos=" }, { status: 400 });
+    const day = await labelsCall(env, "/day", { date });
+    const checks = await labelsChecks(env, date);
+    const rows = [];
+    for (const b of day.batches || []) {
+      for (const [k, ls] of labelsPackages(b)) {
+        const c = checks[b.batchId + "|" + k];
+        const pos = [...new Set([c?.po, ...(c?.pos || []), ...ls.map((l) => l.orderId)].filter(Boolean).map(String))];
+        const hit = want.find((w) => pos.some((p) => p.endsWith(w)));
+        if (!hit) continue;
+        const temu = labelsTemuLines(ls);
+        const now = (c?.items || []).map((i) => ({ sku: i.sku, name: i.name, qty: Number(i.qty) || 0 }));
+        const om = new Map();
+        for (const i of now) { const p = om.get(i.sku); if (p) p.qty += i.qty; else om.set(i.sku, { ...i }); }
+        const before = [...om.values()];
+        rows.push({ po: hit, id: b.batchId + "|" + k, temu: temu.map((t) => [t.qty, t.sku || "-", t.name.slice(0, 60)]),
+          now: now.map((i) => [i.qty, i.sku, String(i.name || "").slice(0, 60)]), holdNow: c?.hold || [], holdNowRecalc: labelsSlipHold(temu, now),
+          before: before.map((i) => [i.qty, i.sku, String(i.name || "").slice(0, 60)]), holdBefore: labelsSlipHold(temu, before), beforeLines: before.length, oldLayoutCut: before.length >= 4 });
+      }
+    }
+    return Response.json({ date, asked: want.length, found: rows.length, rows });
   }
   if (api === "slipaudit") {
     // Read only: the day's packages whose stored check has 2+ products or several orders, compared with Sellercloud
