@@ -5904,6 +5904,23 @@ async function labelsSaveLinks(env, links) {
   if (n) await env.TOKEN_KV.put(LABELS_TITLE_KEY, JSON.stringify(map));
   return n;
 }
+// A Sellercloud order's products, one line per product with its qty. Dec 1 (Shragy: a slip read "UNKNOWN 4 x" the
+// 2 lb Reese's mix): Sellercloud gives every product it can't map the SKU UNKNOWN, so lines were merged by SKU into one
+// UNKNOWN line with the first name and the summed qty. An UNKNOWN line is now kept apart by its own name.
+const labelsItemKey = (it) => (lRealSku(it.sku) ? it.sku : "UNKNOWN|" + labelsTitle(it.name || ""));
+function labelsOrderItems(o) {
+  const m = new Map();
+  for (const i of o.Items || o.OrderItems || []) {
+    const sku = String(i.ProductID || i.SKU || "").trim();
+    if (!sku) continue;
+    const q = Number(i.Qty ?? i.Quantity) || 0;
+    const it = { sku, name: String(i.DisplayName || i.ProductName || "").trim().slice(0, 200), qty: q };
+    const k = labelsItemKey(it);
+    const prev = m.get(k);
+    if (prev) prev.qty += q; else m.set(k, it);
+  }
+  return [...m.values()];
+}
 async function labelsCheckRun(env, date, opts = {}) {
   const day = await labelsCall(env, "/day", { date });
   try { await labelsAddScSkus(env, day, date); } catch {}
@@ -5929,17 +5946,7 @@ async function labelsCheckRun(env, date, opts = {}) {
     for (const o of data.Items || []) sc.set(String(o.OrderSourceOrderID || "").trim(), o);
     for (const x of part) asked.add(x);
   }
-  const itemsOf = (o) => {
-    const m = new Map();
-    for (const i of o.Items || o.OrderItems || []) {
-      const sku = String(i.ProductID || i.SKU || "").trim();
-      if (!sku) continue;
-      const q = Number(i.Qty ?? i.Quantity) || 0;
-      const prev = m.get(sku);
-      if (prev) prev.qty += q; else m.set(sku, { sku, name: String(i.DisplayName || i.ProductName || "").trim().slice(0, 200), qty: q });
-    }
-    return [...m.values()];
-  };
+  const itemsOf = (o) => labelsOrderItems(o);
   // Names Sellercloud gives each SKU (kept across checks, so a short product line can still be compared).
   let names = {};
   try { names = (env.TOKEN_KV && (await env.TOKEN_KV.get(LNAMES_KEY, "json"))) || {}; } catch { names = {}; }
@@ -5994,7 +6001,7 @@ async function labelsCheckRun(env, date, opts = {}) {
     if (orders.length > 1) {
       r.pos = orders.slice(0, 10);
       const m = new Map();
-      for (const oid of orders) { const x = sc.get(oid); if (!x) continue; for (const it of itemsOf(x)) { const prev = m.get(it.sku); if (prev) prev.qty += it.qty; else m.set(it.sku, { ...it }); } }
+      for (const oid of orders) { const x = sc.get(oid); if (!x) continue; for (const it of itemsOf(x)) { const k = labelsItemKey(it); const prev = m.get(k); if (prev) prev.qty += it.qty; else m.set(k, { ...it }); } }
       r.items = [...m.values()];
     }
     if (o) {
@@ -6423,6 +6430,33 @@ async function autoshipRoute(env, url) {
       }
     }
     return Response.json({ date, n: rows.length, left: rows.filter((r) => !r.printed).length, rows: rows.filter((r) => !r.printed || r.check?.fixed || url.searchParams.get("all") === "1").slice(0, 300) });
+  }
+  if (api === "slipaudit") {
+    // Read only: the day's packages whose stored check has 2+ products or several orders, compared with Sellercloud
+    // now: merged (stored slip has fewer lines than Sellercloud), long (4+ lines), with printed marks.
+    const date = (url.searchParams.get("date") || "").trim();
+    if (!isDay(date)) return Response.json({ error: "add &date=YYYY-MM-DD" }, { status: 400 });
+    const day = await labelsCall(env, "/day", { date });
+    const checks = await labelsChecks(env, date);
+    const printed = new Map((day.printed || []).map((x) => [x.batchId + "|" + x.pkg, x.at]));
+    const multi = Object.values(checks).filter((c) => c && ((c.items || []).length > 1 || (c.pos || []).length > 1 || /UNKNOWN/i.test((c.items || []).map((i) => i.sku).join(" "))));
+    const pos = [...new Set(multi.flatMap((c) => (c.pos && c.pos.length ? c.pos : [c.po])).filter(Boolean))];
+    const sc = new Map();
+    for (let i = 0; i < pos.length; i += 25) {
+      const data = await scGet(env, "/Orders", { pageNumber: 1, pageSize: 25, orderSourceOrderIDList: pos.slice(i, i + 25) });
+      for (const o of data.Items || []) sc.set(String(o.OrderSourceOrderID || "").trim(), o);
+    }
+    const rows = multi.map((c) => {
+      const ps = c.pos && c.pos.length ? c.pos : [c.po];
+      const now = []; for (const p of ps) { const o = sc.get(p); if (o) now.push(...labelsOrderItems(o)); }
+      const stored = c.items || [];
+      return { id: c.id, po: ps.join(","), printed: printed.get(c.id) || null, kind: c.kind, aside: !!c.aside, listed: !!c.listed,
+        storedN: stored.length, nowN: now.length, merged: now.length > stored.length, long: Math.max(now.length, stored.length) >= 4,
+        unknown: now.filter((i) => !lRealSku(i.sku)).length,
+        stored: stored.map((i) => i.sku + " x" + i.qty).join(" + "), now: now.map((i) => (lRealSku(i.sku) ? i.sku : "UNKNOWN:" + String(i.name).slice(0, 40)) + " x" + i.qty).join(" + ") };
+    });
+    const pick = rows.filter((r) => r.merged || r.long || url.searchParams.get("all") === "1");
+    return Response.json({ date, multi: rows.length, merged: rows.filter((r) => r.merged).length, long: rows.filter((r) => r.long).length, printedBad: pick.filter((r) => r.printed).length, rows: pick.slice(0, 300) });
   }
   if (api === "product") {
     // Read only: Sellercloud catalog products whose SKU or name has &q= (up to 50), with their short fields.
