@@ -6545,6 +6545,25 @@ async function autoshipRoute(env, url) {
     const found = new Map((data.Items || []).map((o) => [String(o.OrderSourceOrderID || "").trim(), o]));
     return Response.json({ orders: pos.map((po) => { const o = found.get(po); return o ? [po, o.ID, o.ShippingStatus, (o.Items || o.OrderItems || []).map((i) => String(i.ProductID || i.SKU) + " x" + (i.Qty ?? i.Quantity)).join(" + ")] : [po, null]; }) });
   }
+  if (api === "notgood") {
+    // Read only: each of the day's labels whose check is not good (&kind= to keep one kind), with what the label
+    // says, what Sellercloud has, and whether it was printed.
+    const date = (url.searchParams.get("date") || "").trim();
+    if (!isDay(date)) return Response.json({ error: "add &date=YYYY-MM-DD" }, { status: 400 });
+    const kind = (url.searchParams.get("kind") || "").trim();
+    const day = await labelsCall(env, "/day", { date });
+    const checks = await labelsChecks(env, date);
+    const printed = new Map((day.printed || []).map((pr) => [pr.batchId + "|" + pr.pkg, pr]));
+    const lineOf = new Map();
+    for (const b of day.batches || []) for (const [pkg, lines] of labelsPackages(b)) lineOf.set(b.batchId + "|" + pkg, lines);
+    const rows = Object.values(checks).filter((c) => !c.good && (!kind || c.kind === kind)).map((c) => {
+      const pr = printed.get(c.id);
+      return { id: c.id, po: c.po, kind: c.kind, reasons: c.reasons, shipped: !!c.shipped, aside: !!c.aside, fixed: !!c.fixed, hold: c.hold || null,
+        label: (lineOf.get(c.id) || []).map((l) => [String(l.productName || l.sku || "").slice(0, 90), l.scSku || "", l.qty]),
+        sc: (c.items || []).map((i) => i.sku + " x" + i.qty), printed: pr ? [pr.at, pr.by, pr.times] : null };
+    });
+    return Response.json({ n: rows.length, rows });
+  }
   if (api === "checkslice") {
     // Read only in Sellercloud (writes stored checks, as the Hub's Check all does): checks the day's packages
     // from position "from", "size" of them, the same way one Hub Check all call does, to test it reaches them all.
