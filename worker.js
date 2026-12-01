@@ -6056,6 +6056,40 @@ async function labelsCheckRun(env, date, opts = {}) {
         }
       } else other("Sellercloud shows no products on this order");
     }
+    // Dec 1 (Shragy: "This has to be 100 percent accurate, I am relying on this"). A box with more than one product is
+    // packed from its slip, so the slip (Sellercloud's lines) must agree with Temu's own lines on the label file: the
+    // same number of products, the same qty for each, the same total units, and every product known to Sellercloud.
+    // Anything else puts the order on hold (r.hold): the Hub doesn't print it with the other mixed orders and shows it
+    // as "Check this order" until someone looks at it. Judging good/not good is unchanged.
+    if (r.items.length > 1 || p.lines.length > 1 || orders.length > 1) {
+      const tm = new Map();
+      for (const l of p.lines) {
+        const k = labelsTitle(l.sku || l.productName || "");
+        const prev = tm.get(k);
+        if (prev) prev.qty += Number(l.qty) || 0;
+        else tm.set(k, { name: String(l.productName || l.sku || "").slice(0, 200), qty: Number(l.qty) || 0, sku: lRealSku(l.scSku) ? String(l.scSku) : "" });
+      }
+      const temu = [...tm.values()];
+      r.temu = temu.slice(0, 30);
+      const hold = [];
+      const sum = (a) => a.reduce((t, x) => t + (Number(x.qty) || 0), 0);
+      if (!r.items.length) hold.push("Sellercloud has no products for this order");
+      else {
+        if (temu.length !== r.items.length) hold.push(`Temu lists ${temu.length} products, Sellercloud has ${r.items.length}`);
+        if (sum(temu) !== sum(r.items)) hold.push(`Temu has ${sum(temu)} units, Sellercloud has ${sum(r.items)}`);
+        const qs = (a) => a.map((x) => Number(x.qty) || 0).sort((x, y) => x - y).join(",");
+        if (temu.length === r.items.length && qs(temu) !== qs(r.items)) hold.push("the quantities on Temu and Sellercloud differ");
+        for (const t of temu) {
+          if (!t.sku) continue;
+          const it = r.items.find((i) => i.sku === t.sku);
+          if (!it) hold.push(`Temu has ${t.qty} x ${t.sku}, Sellercloud doesn't list it`);
+          else if (it.qty !== t.qty) hold.push(`${t.sku}: Temu ${t.qty}, Sellercloud ${it.qty}`);
+        }
+        const unk = r.items.filter((i) => !lRealSku(i.sku)).length;
+        if (unk) hold.push(`Sellercloud doesn't know ${unk} ${unk === 1 ? "product" : "products"} (UNKNOWN): check by name`);
+      }
+      if (hold.length) r.hold = hold.slice(0, 8);
+    }
     r.good = r.reasons.length === 0;
     if (r.good) r.kind = r.shipped ? "shipped" : "good";
     results.push(r);
