@@ -6540,6 +6540,12 @@ async function autoshipRoute(env, url) {
     const items = (data?.Items || []).map((x) => Object.fromEntries(Object.entries(x).filter(([k, v]) => v !== null && v !== "" && v !== 0 && v !== false && (typeof v !== "object" || (Array.isArray(v) && v.length)) && String(JSON.stringify(v)).length < 300 && /id$|sku|name|title|kit|qty|quantity|pack|upc|weight|size|desc|alias|child|parent|component/i.test(k))));
     return Response.json({ n: items.length, items });
   }
+  if (api === "scitems") {
+    // Read only: every field Sellercloud gives on the items of some Temu orders (&pos=PO-1,PO-2, up to 10).
+    const pos = (url.searchParams.get("pos") || "").split(",").map((x) => x.trim()).filter(Boolean).slice(0, 10);
+    const data = await scGet(env, "/Orders", { pageNumber: 1, pageSize: 10, orderSourceOrderIDList: pos });
+    return Response.json({ orders: (data.Items || []).map((o) => ({ po: o.OrderSourceOrderID, id: o.ID, items: (o.Items || o.OrderItems || []).map((i) => Object.fromEntries(Object.entries(i).filter(([, v]) => v !== null && v !== "" && v !== false && !(Array.isArray(v) && !v.length)))) })) });
+  }
   if (api === "lookup") {
     // Read only: what Sellercloud holds now for some Temu orders (&pos=PO-1,PO-2, up to 25).
     const pos = (url.searchParams.get("pos") || "").split(",").map((x) => x.trim()).filter(Boolean).slice(0, 25);
