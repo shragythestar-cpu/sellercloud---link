@@ -5337,6 +5337,8 @@ export class LabelStore {
           try { pv = prev ? JSON.parse(prev.v) : {}; } catch {}
           v = { ...c, aside: !!pv.aside && !c.good, listed: !!pv.aside && !!pv.listed && !c.good,
             fixed: !!pv.fixed && !c.good && ((c.kind === "wrong" && (c.items || []).length === 1) || (c.kind === "mixed" && (c.items || []).length > 1)) };
+          // Dec 1: keep when a label was set aside / fixed across a new check, so it can be traced later.
+          for (const f of ["aside", "listed", "fixed"]) if (v[f] && pv[f + "At"]) v[f + "At"] = pv[f + "At"];
         }
         this.sql.exec("INSERT INTO checks (date, id, v) VALUES (?, ?, ?) ON CONFLICT(date, id) DO UPDATE SET v = excluded.v", date, c.id, JSON.stringify(v));
       }
@@ -6558,7 +6560,7 @@ async function autoshipRoute(env, url) {
     for (const b of day.batches || []) for (const [pkg, lines] of labelsPackages(b)) lineOf.set(b.batchId + "|" + pkg, lines);
     const rows = Object.values(checks).filter((c) => !c.good && (!kind || c.kind === kind)).map((c) => {
       const pr = printed.get(c.id);
-      return { id: c.id, po: c.po, kind: c.kind, reasons: c.reasons, shipped: !!c.shipped, aside: !!c.aside, fixed: !!c.fixed, hold: c.hold || null,
+      return { id: c.id, po: c.po, kind: c.kind, reasons: c.reasons, shipped: !!c.shipped, aside: !!c.aside, fixed: !!c.fixed, fixedAt: c.fixedAt || null, asideAt: c.asideAt || null, checkedAt: c.at || null, hold: c.hold || null,
         label: (lineOf.get(c.id) || []).map((l) => [String(l.productName || l.sku || "").slice(0, 90), l.scSku || "", l.qty]),
         sc: (c.items || []).map((i) => i.sku + " x" + i.qty), printed: pr ? [pr.at, pr.by, pr.times] : null };
     });
