@@ -5921,6 +5921,9 @@ function labelsTemuLines(lines) {
   return [...tm.values()];
 }
 // Dec 1: why a mixed slip (items, Sellercloud's lines) must be held against Temu's lines; [] when it matches exactly.
+// Dec 1: a listing title as one exact key: lower case, every run of non-letters/digits as one space (Sellercloud stores
+// Temu's title with ' , – & dropped: "REESE'S ... Trees – About 32" -> "REESE S ... Trees About 32").
+const labelsNameKey = (t) => String(t || "").toLowerCase().replace(/[’']/g, " ").replace(/[^a-z0-9]+/g, " ").trim();
 function labelsSlipHold(temu, items) {
   const hold = [];
   const sum = (a) => a.reduce((t, x) => t + (Number(x.qty) || 0), 0);
@@ -5929,10 +5932,43 @@ function labelsSlipHold(temu, items) {
   if (sum(temu) !== sum(items)) hold.push(`Temu has ${sum(temu)} units, Sellercloud has ${sum(items)}`);
   const qs = (a) => a.map((x) => Number(x.qty) || 0).sort((x, y) => x - y).join(",");
   if (temu.length === items.length && qs(temu) !== qs(items)) hold.push("the quantities on Temu and Sellercloud differ");
+  // Dec 1 (Shragy: "its just lying"). The label carries only Temu's listing title; t.sku is the SKU we learned for that
+  // title, and one title can be sold in several pack sizes (Reese's Trees: 1 bag = "Trees", 2 bags = "Trees2"). So a
+  // Temu line is first paired with Sellercloud's lines by the listing title Sellercloud stores on the line (its item
+  // name is Temu's title), word for word: then Sellercloud's SKU on that line is the pack Temu sold, and only the qty is
+  // compared. A different product (another title, e.g. Trees 65 or Candy Mix 2 LB vs 1 LB) never pairs. Only when no
+  // Sellercloud line carries the title does the learned SKU decide, as before.
+  const byName = new Map();
+  for (const i of items) {
+    const k = labelsNameKey(i.name);
+    if (!k) continue;
+    if (!byName.has(k)) byName.set(k, []);
+    byName.get(k).push(i);
+  }
+  const nameHit = (nm) => {
+    const k = labelsNameKey(nm);
+    if (!k) return null;
+    if (byName.has(k)) return byName.get(k);
+    // Sellercloud may cut a long title short: accept only a long exact start (15+ words), never a loose match.
+    const kw = k.split(" ");
+    let hit = null;
+    for (const [n, arr] of byName) {
+      const nw = n.split(" ");
+      const short = nw.length < kw.length ? nw : kw, long = nw.length < kw.length ? kw : nw;
+      if (short.length >= 15 && short.every((w, j) => w === long[j])) { if (hit) return null; hit = arr; }
+    }
+    return hit;
+  };
   for (const t of temu) {
+    const named = nameHit(t.name);
+    if (named) {
+      const q = sum(named);
+      if (q !== t.qty) hold.push(`${lShort(t.name)}: Temu ${t.qty}, Sellercloud ${q}`);
+      continue;
+    }
     if (!t.sku) continue;
     const it = items.find((i) => i.sku === t.sku);
-    if (!it) hold.push(`Temu has ${t.qty} x ${t.sku}, Sellercloud doesn't list it`);
+    if (!it) hold.push(`Temu has ${t.qty} x "${lShort(t.name)}", Sellercloud has no line with that title or SKU ${t.sku}`);
     else if (it.qty !== t.qty) hold.push(`${t.sku}: Temu ${t.qty}, Sellercloud ${it.qty}`);
   }
   const unk = items.filter((i) => !lRealSku(i.sku)).length;
@@ -6476,6 +6512,32 @@ async function autoshipRoute(env, url) {
       }
     }
     return Response.json({ date, n: rows.length, left: rows.filter((r) => !r.printed).length, rows: rows.filter((r) => !r.printed || r.check?.fixed || url.searchParams.get("all") === "1").slice(0, 300) });
+  }
+  if (api === "holdaudit") {
+    // Read only (Dec 1): every stored mixed check of the day, its hold as stored and as the title-pairing check gives it now.
+    const date = (url.searchParams.get("date") || "").trim();
+    if (!isDay(date)) return Response.json({ error: "add &date=YYYY-MM-DD" }, { status: 400 });
+    const day = await labelsCall(env, "/day", { date });
+    try { await labelsAddScSkus(env, day, date); } catch {}
+    const checks = await labelsChecks(env, date);
+    const rows = [];
+    let held = 0, heldNow = 0, cleared = 0, added = 0;
+    for (const b of day.batches || []) {
+      for (const [k, ls] of labelsPackages(b)) {
+        const c = checks[b.batchId + "|" + k];
+        if (!c || !(c.items || []).length) continue;
+        if (!((c.items || []).length > 1 || ls.length > 1 || (c.pos || []).length > 1)) continue;
+        const temu = labelsTemuLines(ls);
+        const items = (c.items || []).map((i) => ({ sku: i.sku, name: i.name, qty: Number(i.qty) || 0 }));
+        const was = c.hold || [], now = labelsSlipHold(temu, items);
+        if (was.length) held++;
+        if (now.length) heldNow++;
+        if (was.length && !now.length) cleared++;
+        if (!was.length && now.length) added++;
+        if (was.length || now.length) rows.push({ po: c.po, printed: !!c.printed, was, now, temu: temu.map((t) => [t.qty, t.sku || "-", t.name.slice(0, 70)]), sc: items.map((i) => [i.qty, i.sku, String(i.name || "").slice(0, 70)]) });
+      }
+    }
+    return Response.json({ date, held, heldNow, cleared, added, rows });
   }
   if (api === "slipproof") {
     // Read only (Dec 1, Shragy: "how could it be that it didn't catch the real issues"): for &pos= (comma list), each
