@@ -5874,8 +5874,8 @@ async function mirrorEnrich(env, ctx, map, inScope, log) {
     const saysPlaceholder = /placeholder/i.test(updatesText);
     if ((isPlaceholderQty(liveQty) || saysPlaceholder) && hubQty === String(cvs[C.qty]?.text || "").trim()) {
       const q = mirrorParseQty(desc, updatesText);
+      // The Hub board requires QTY To Produce, so a placeholder can't be emptied; the Hub shows it as "Not set".
       if (q != null && q !== liveQty) cols[C.qty] = String(q);
-      else if (q == null && hubQty !== "") cols[C.qty] = "";   // a placeholder isn't a quantity: left empty ("Not set")
     }
     try {
       if (Object.keys(cols).length) { await mirrorMutate(env, ctx, "change", { itemId: r.testId, cols }); ctx.counts.enriched = (ctx.counts.enriched || 0) + 1; }
