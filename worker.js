@@ -76,8 +76,9 @@
 //     one break-down, one assembly per part into its bin at the same units per kit, leftover removed once; every card
 //     of the run is locked to the main card. Every plan answer has features { splitOutputs: true, maxOutputs: 6 }.
 //   Live-board copy (Nov 24): every 5 minutes (cron */5) reads the live Production Schedule (READ ONLY) and copies its
-//     open productions (group Production Schedule, not Done) to the Hub board 18439411777; Text MIRROR_ENABLED = yes turns
-//     it on. GET /mirror/status (ASSEMBLE_KEY or APP_KEY). Writes only to the Hub board, through mirrorMutate.
+//     open productions (group Production Schedule, not Done) to the Hub board 18439411777. Stopped Nov 26; back on Dec 2
+//     for live items created from MIRROR_NEW_FROM on only (switch: MIRROR_STOPPED in the code). GET /mirror/status
+//     (ASSEMBLE_KEY or APP_KEY). Writes only to the Hub board, through mirrorMutate.
 //   Labels (Nov 24; nothing calls Sellercloud). Carrier (Nov 24): upload data takes a batch-level `carrier`; batches and
 //     /labels/batch show `carrier` and `carriers` (worked out from the lines for older batches); /labels/batches and
 //     /labels/stats take ?carrier=; /labels/stats adds `carriers`.
@@ -5491,10 +5492,14 @@ const MIRROR_COLS = [
 const MIRROR_ONCE = [[MC.shipmentId, "long_text"], [MC.fbaLocation, "text"]];
 const MIRROR_FILES = ["file_mm2tnx4a", "file_mm2tgk84", "file_mm2t70h5"];
 const MIRROR_EARLY = new Set(["Unassigned", "Assigned", "Queued", "Next Up Manual", "Next Up Machine"]);
-// Nov 26: Shragy asked to stop the copy. Off here in the code, whatever MIRROR_ENABLED says in the dashboard (the
-// variable is kept by keep_vars, so a push can't change it). To turn the copy back on: set MIRROR_STOPPED to false and push.
-const MIRROR_STOPPED = true;
-const mirrorOn = (env) => !MIRROR_STOPPED && String(env.MIRROR_ENABLED || "").trim().toLowerCase() === "yes";
+// Nov 26: Shragy asked to stop the copy. Dec 2 he asked: "from now on every production added needs to come in at assign
+// crews from the production board we uise currrently" and "ignore what there currently". So the copy is back on, in the
+// code (not the dashboard variable), and only for live items created at or after MIRROR_NEW_FROM. Older live items are
+// never copied; copies made before Nov 26 that were removed stay removed. To stop it again: set MIRROR_STOPPED to true.
+const MIRROR_STOPPED = false;
+const MIRROR_NEW_FROM = Date.parse("2026-12-02T18:52:00Z");
+const mirrorOn = (env) => !MIRROR_STOPPED;
+const mirrorIsNew = (it) => { const t = Date.parse(it?.created_at || ""); return Number.isFinite(t) && t >= MIRROR_NEW_FROM; };
 const mirrorSkip = (env) => new Set(String(env.MIRROR_SKIP ?? "13598232255").split(",").map((x) => x.trim()).filter(Boolean));
 
 // Live board: reads only. Refuses anything that isn't a query.
@@ -5567,9 +5572,9 @@ async function mirrorLiveScope(env) {
   let cursor = null, first = true;
   while (first || cursor) {
     const d = first
-      ? await liveRead(env, `query($b:[ID!],$g:[String],$c:[String!]){ boards(ids:$b){ groups(ids:$g){ items_page(limit:100){ cursor items{ id name state group{ id } column_values(ids:$c){ id text value } } } } } }`,
+      ? await liveRead(env, `query($b:[ID!],$g:[String],$c:[String!]){ boards(ids:$b){ groups(ids:$g){ items_page(limit:100){ cursor items{ id name state created_at group{ id } column_values(ids:$c){ id text value } } } } } }`,
         { b: [MIRROR_LIVE], g: [MIRROR_GROUP.live], c: LIVE_COL_IDS })
-      : await liveRead(env, `query($cur:String!,$c:[String!]){ next_items_page(limit:100, cursor:$cur){ cursor items{ id name state group{ id } column_values(ids:$c){ id text value } } } }`,
+      : await liveRead(env, `query($cur:String!,$c:[String!]){ next_items_page(limit:100, cursor:$cur){ cursor items{ id name state created_at group{ id } column_values(ids:$c){ id text value } } } }`,
         { cur: cursor, c: LIVE_COL_IDS });
     const page = first ? d.boards?.[0]?.groups?.[0]?.items_page : d.next_items_page;
     if (!page) break;
@@ -5666,6 +5671,8 @@ async function runMirror(env) {
       if (it.state && it.state !== "active") continue;
       if (skip.has(String(it.id))) continue;
       if (mirrorVal(cvs[MC.status], "status") === "Done") continue;
+      // Only productions added from MIRROR_NEW_FROM on (or ones that already have a copy record).
+      if (!map[String(it.id)] && !mirrorIsNew(it)) continue;
       inScope.set(String(it.id), { it, cvs });
     }
     // Active copies whose live item isn't in scope now: Done, moved, or gone.
