@@ -105,3 +105,5 @@ The worker can assemble kits in Sellercloud with the same call Sellercloud's own
   `{ warehouseId, bins: [{ bin, exists, totalQty, skus: [{ sku, qty }] }] }` for Skustack Warehouse only. Read-only
   (WarehouseBin_ListAll and ProductWarehouseBin_All_ByBinName); each bin is kept 60 s. `debug: true` adds the reply's
   field names per bin, uncached.
+
+- **Nine Yards FBA dashboard (Dec 2).** Read only. The worker signs in to Nine Yards and lists FBA shipments for the Hub's FBA dashboard tab. Shragy types three secrets into Cloudflare himself (Settings > Variables and Secrets, type Secret): `NINEYARD_EMAIL`, `NINEYARD_PASSWORD`, `NINEYARD_COMPANY_ID`. Until they exist the Hub shows "Nine Yards login isn't set up yet". Refreshes every 15 minutes (on the */5 timer) and on the Hub's Refresh button (`POST /nineyard/refresh`, at most every 30 s). The Hub reads `GET /nineyard/shipments` with its key. No call writes to Nine Yards.

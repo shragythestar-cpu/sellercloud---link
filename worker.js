@@ -3808,6 +3808,15 @@ async function handle(request, env) {
     if (!ok) return json({ error: "Missing or wrong key." }, 401);
     return json(await mirrorStatus(env));
   }
+  if (p0 === "/nineyard/shipments" || p0 === "/nineyard/refresh") {
+    const want = p0 === "/nineyard/refresh" ? "POST" : "GET";
+    if (request.method !== want) return json({ error: want === "POST" ? `Use POST for ${p0}.` : "Only GET is allowed here." }, 405);
+    const k = (url.searchParams.get("key") || request.headers.get("X-App-Key") || "").trim();
+    const ok = !!k && ((env.APP_KEY && safeEqual(k, env.APP_KEY.trim())) || (env.ASSEMBLE_KEY && safeEqual(k, env.ASSEMBLE_KEY.trim())));
+    if (!ok) return json({ error: "Missing or wrong key." }, 401);
+    if (p0 === "/nineyard/refresh") return json(await nyRefresh(env, { force: true }));
+    return json(await nyRead(env));
+  }
   if (p0 === "/bins/contents") {
     if (request.method !== "POST") return json({ error: "Use POST for /bins/contents." }, 405);
     const k = (url.searchParams.get("key") || request.headers.get("X-App-Key") || "").trim();
@@ -5221,6 +5230,122 @@ async function scanRoute(request, env, path, url) {
 
 
 // The labels store: one SQLite Durable Object holding every batch and its lines.
+// ---------------------------------------------------------------------------------------------------------------------
+// Nine Yards FBA dashboard (Dec 2). Shragy: "Yes, build it", "my login", "will set that up after". READ ONLY: the only
+// Nine Yards calls here are POST /api/OAuth/UsernameToken (sign in) and GET /api/Shipping (list shipments). Nothing is
+// ever written to Nine Yards. Login comes from secrets he types into Cloudflare himself: NINEYARD_EMAIL,
+// NINEYARD_PASSWORD, NINEYARD_COMPANY_ID. Until they are set, /nineyard/shipments answers { connected: false }.
+// Refreshed by the */5 cron when the copy is older than 15 minutes, and on the Hub's Refresh button (/nineyard/refresh,
+// at most once every 30 seconds). The Hub reads /nineyard/shipments (APP_KEY or ASSEMBLE_KEY).
+const NY_BASE = "https://backyard.nineyard.com";
+const NY_TOKEN = "ny:token";
+const NY_DATA = "ny:shipments";
+const NY_LOCK = "ny:lock";
+const NY_EVERY_MS = 15 * 60_000;
+const NY_OPEN = ["WORKING", "READY_TO_SHIP", "SHIPPED", "IN_TRANSIT", "DELIVERED", "CHECKED_IN", "RECEIVING"];
+const nyConfigured = (env) => !!(env.NINEYARD_EMAIL && env.NINEYARD_PASSWORD && env.NINEYARD_COMPANY_ID && env.TOKEN_KV);
+
+async function nyFetch(env, path, init = {}) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    countFetch();
+    const r = await fetch(NY_BASE + path, init);
+    if (r.status === 429) {
+      const wait = Math.min(30, parseInt(r.headers.get("Retry-After") || "5", 10) || 5);
+      if (attempt < 2) { await sleep(wait * 1000); continue; }
+    }
+    return r;
+  }
+}
+async function nyToken(env, fresh = false) {
+  if (!fresh) {
+    const t = await env.TOKEN_KV.get(NY_TOKEN, "json");
+    if (t?.token && t.exp > Date.now() + 60_000) return t.token;
+  }
+  const r = await nyFetch(env, "/api/OAuth/UsernameToken", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: String(env.NINEYARD_EMAIL).trim(), password: String(env.NINEYARD_PASSWORD), companyId: Number(String(env.NINEYARD_COMPANY_ID).trim()) }),
+  });
+  if (r.status === 204) throw new Error("Nine Yards didn't accept the email, password or company ID.");
+  if (r.status === 403) throw new Error("Nine Yards blocked this address for now (too many calls).");
+  if (!r.ok) throw new Error(`Nine Yards sign-in failed (${r.status}).`);
+  const d = await r.json().catch(() => ({}));
+  const token = d.accessToken || d.access_token || d.token;
+  if (!token) throw new Error("Nine Yards sign-in gave no token.");
+  // Valid 12 hours per Nine Yards; keep it 11.
+  await env.TOKEN_KV.put(NY_TOKEN, JSON.stringify({ token, exp: Date.now() + 11 * 3600_000 }), { expirationTtl: 11 * 3600 });
+  return token;
+}
+async function nyGet(env, path) {
+  let token = await nyToken(env);
+  let r = await nyFetch(env, path, { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } });
+  if (r.status === 401) { token = await nyToken(env, true); r = await nyFetch(env, path, { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } }); }
+  if (r.status === 403) throw new Error("Nine Yards blocked this address for now (too many calls).");
+  if (!r.ok) throw new Error(`Nine Yards answered ${r.status} for shipments.`);
+  return r.json();
+}
+const nyPick = (o, ...keys) => { for (const k of keys) if (o && o[k] !== undefined && o[k] !== null) return o[k]; return null; };
+function nyRow(x) {
+  const dest = nyPick(x, "destinationWarehouse", "DestinationWarehouse") || {};
+  return {
+    id: nyPick(x, "shipmentHeaderId", "ShipmentHeaderId"),
+    shipmentId: nyPick(x, "amazonShipmentId", "AmazonShipmentId") || "",
+    name: nyPick(x, "shipmentName", "ShipmentName") || "",
+    account: nyPick(x, "account", "Account") || "",
+    to: nyPick(dest, "code", "Code") || "",
+    status: String(nyPick(x, "status", "Status") || "").toUpperCase(),
+    units: Number(nyPick(x, "totalQty", "TotalQty") || 0),
+    received: Number(nyPick(x, "receivedQty", "ReceivedQty") || 0),
+    boxes: Number(nyPick(x, "boxCount", "BoxCount") || 0),
+    allBoxed: !!nyPick(x, "allBoxed", "AllBoxed"),
+    skus: Number(nyPick(x, "totalSkus", "TotalSkus") || 0),
+    created: nyPick(x, "createdOn", "CreatedOn") || "",
+    starred: !!nyPick(x, "isStarred", "IsStarred"),
+    completed: !!nyPick(x, "isCompleted", "IsCompleted"),
+  };
+}
+async function nyList(env, query, max) {
+  const rows = [];
+  for (let start = 0; start < max; start += 100) {
+    const d = await nyGet(env, `/api/Shipping?${query}${query ? "&" : ""}StartRow=${start}&EndRow=${start + 100}`);
+    const page = Array.isArray(d) ? d : Array.isArray(d?.items) ? d.items : Array.isArray(d?.data) ? d.data : [];
+    rows.push(...page);
+    if (page.length < 100) break;
+  }
+  return rows;
+}
+async function nyRefresh(env, { force = false } = {}) {
+  if (!nyConfigured(env)) return { connected: false, message: "Nine Yards login isn't set up yet." };
+  const old = await env.TOKEN_KV.get(NY_DATA, "json");
+  const age = old?.at ? Date.now() - Date.parse(old.at) : Infinity;
+  if (!force && age < NY_EVERY_MS - 30_000) return { connected: true, ...old };
+  if (force && age < 30_000) return { connected: true, ...old };
+  const held = await env.TOKEN_KV.get(NY_LOCK);
+  if (held && Number(held) > Date.now()) return { connected: true, ...(old || {}), busy: true };
+  await env.TOKEN_KV.put(NY_LOCK, String(Date.now() + 90_000), { expirationTtl: 120 });
+  try {
+    // Newest 300 of any status (for "shipped this week"), plus every open one (older open shipments too).
+    const recent = await nyList(env, "", 300);
+    const open = await nyList(env, NY_OPEN.map((st) => `Statuses=${st}`).join("&"), 500);
+    const byId = new Map();
+    for (const x of [...recent, ...open]) { const r = nyRow(x); if (r.id != null) byId.set(String(r.id), r); }
+    const out = { at: new Date().toISOString(), shipments: [...byId.values()].sort((a, b) => String(b.created).localeCompare(String(a.created))), error: null };
+    await env.TOKEN_KV.put(NY_DATA, JSON.stringify(out));
+    return { connected: true, ...out };
+  } catch (e) {
+    const out = { ...(old || { shipments: [] }), error: e.message, errorAt: new Date().toISOString() };
+    await env.TOKEN_KV.put(NY_DATA, JSON.stringify(out)).catch(() => {});
+    return { connected: true, ...out };
+  } finally {
+    await env.TOKEN_KV.delete(NY_LOCK).catch(() => {});
+  }
+}
+async function nyRead(env) {
+  if (!nyConfigured(env)) return { connected: false, message: "Nine Yards login isn't set up yet." };
+  const d = await env.TOKEN_KV.get(NY_DATA, "json");
+  if (!d) return nyRefresh(env, { force: true });
+  return { connected: true, ...d };
+}
+
 export class LabelStore {
   constructor(state) {
     this.sql = state.storage.sql;
@@ -7030,6 +7155,8 @@ export default {
     // The live-board copy has its own 5-minute timer and does nothing else.
     if (event && event.cron === MIRROR_CRON) {
       ctx.waitUntil(runMirror(env).then((r) => console.log("mirror: " + JSON.stringify(r).slice(0, 500))).catch((e) => console.log("mirror failed: " + e.message)));
+      // Nine Yards FBA dashboard: refreshes itself when its copy is 15 minutes old (read only).
+      ctx.waitUntil(nyRefresh(env).then((r) => console.log("nineyard: " + (r.error || (r.shipments ? r.shipments.length + " shipments" : r.message || "")))).catch((e) => console.log("nineyard failed: " + e.message)));
       return;
     }
     callStart = Date.now();
