@@ -5770,6 +5770,122 @@ async function mirrorCopyFiles(env, ctx, rec, hubId, cvs, log) {
   return true;
 }
 
+// ---- Copy details (Dec 2, Shragy: "productions are coming in but with missing info qty is not accurate some photos
+// missing"). The live board keeps a production's real details in its update (comment) text and often a placeholder qty,
+// and it has no Sellercloud SKU or photo. For each active copy this fills, on the HUB item only and only where the Hub
+// field is still empty: Sellercloud SKU + photo (the "Pull from" product, else the product named in the description,
+// found on the Sellercloud Products board or in Sellercloud's catalog, exact name or SKU only), Special Instructions
+// (the live item's update text, mentions removed), Fnsku + Production name for items named by their FNSKU, and the qty
+// when the live qty is a placeholder and the update gives the real one. Reads of the live board and the products board
+// are queries only; nothing is written to either.
+const MIRROR_ENRICH_V = 1;
+const MIRROR_ENRICH_COLS = { sku: "link9kliim31", photo: "link_mm97jyka", instr: "long_text_mm97dxja", fnsku: "text_mm2t9k42",
+  pname: "text_mm9f5e2k", qty: "numeric_mm2tqrq1", desc: "text_mm2tm45r" };
+const MIRROR_ENRICH_MAX = 8;          // copies looked at per run
+const MIRROR_ENRICH_RETRY_MS = 10 * 60_000;
+const MIRROR_ENRICH_FOR_MS = 6 * 3600_000;  // keeps looking for late updates this long after the copy was made
+const isFnsku = (s) => /^X0[0-9A-Z]{8}$/i.test(String(s || "").trim());
+const mirrorNorm = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9.]+/g, " ").trim();
+const isPlaceholderQty = (q) => q == null || !Number.isFinite(q) || q <= 0 || q >= 1_000_000;
+
+function mirrorCleanUpdate(t) {
+  return String(t || "").replace(/(^|\s)@[A-Z][\w.'-]*(?:\s+[A-Z][\w.'-]*)?/g, "$1").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+// Product names to look up, best first.
+function mirrorSourceNames(liveName, desc, updatesText) {
+  const out = [];
+  const add = (s) => { const v = String(s || "").replace(/^[\s:–-]+|[\s.,;:–-]+$/g, "").trim(); if (v.length >= 4 && !out.some((x) => mirrorNorm(x) === mirrorNorm(v))) out.push(v); };
+  for (const src of [updatesText, desc]) {
+    for (const m of String(src || "").matchAll(/pull(?:\s+inventory)?\s+from\s*:?\s*([^\n]+)/gi)) { add(m[1]); add(m[1].split(/\s+-\s+/)[0]); }
+  }
+  for (const src of [updatesText, desc]) {
+    for (const m of String(src || "").matchAll(/entire\s+(?:quantity|qty)\s+of\s+(.+?)\s+into\b/gi)) add(m[1]);
+  }
+  if (desc && desc.length <= 140 && !/\b(pack|pull|produce|assemble|label)\b/i.test(desc)) add(desc);
+  if (!isFnsku(liveName)) add(liveName);
+  return out.slice(0, 5);
+}
+function mirrorParseQty(desc, updatesText) {
+  const all = `${updatesText || ""}\n${desc || ""}`;
+  const pick = (m) => { const n = m ? Number(String(m[1]).replace(/,/g, "")) : NaN; return Number.isFinite(n) && n > 0 && n < 1_000_000 ? n : null; };
+  return pick(all.match(/\bqty(?:\s+to\s+produce)?\s*:\s*([\d,]+)/i))
+    ?? pick(all.match(/\bproduce\s+([\d,]+)\s*x\b/i))
+    ?? pick(String(desc || "").match(/^\s*([\d,]+)\s+[^.\n]*?\b(?:kits?|bags?|units?|boxes?|cases?|packs?|pcs|pieces)\b/i));
+}
+// Exact match only (name or SKU, case and punctuation ignored): products board first, then Sellercloud's catalog.
+async function mirrorFindProduct(env, names, log) {
+  const urlTemplate = env.SC_PRODUCT_URL || "https://lgd.delta.sellercloud.com/catalog/catalog-details.aspx?ID={sku}";
+  for (const n of names) {
+    const key = mirrorNorm(n);
+    let hits = [];
+    try { hits = await boardSearch(env, n); } catch (e) { log.push(`products board search failed: ${e.message}`.slice(0, 160)); }
+    const hit = hits.find((h) => mirrorNorm(h.sku) === key || mirrorNorm(h.name) === key);
+    if (hit) return { sku: hit.sku, name: hit.name, link: hit.link, photo: hit.imageUrl, from: "products board" };
+  }
+  for (const n of names.slice(0, 2)) {
+    const key = mirrorNorm(n);
+    try {
+      const co = warehouseCompanyId(env);
+      const data = await scGet(env, "/catalog", { Keyword: n, companyID: co ? [co] : undefined, pageNumber: 1, pageSize: 25 });
+      const p = (data.Items || []).find((x) => mirrorNorm(x.ID ?? x.ProductID) === key || mirrorNorm(x.ProductName) === key);
+      if (p) {
+        const sku = String(p.ID ?? p.ProductID).trim();
+        return { sku, name: p.ProductName || sku, link: urlTemplate.replace("{sku}", encodeURIComponent(sku)), photo: p.ImageUrl || null, from: "Sellercloud" };
+      }
+    } catch (e) { log.push(`Sellercloud search failed: ${e.message}`.slice(0, 160)); break; }
+  }
+  return null;
+}
+async function mirrorEnrich(env, ctx, map, inScope, log) {
+  const now = Date.now();
+  const due = Object.values(map).filter((r) => r.state === "active" && r.testId && inScope.has(r.liveId) && (
+    !r.enrich || r.enrich.v < MIRROR_ENRICH_V ||
+    (!r.enrich.done && now - (r.enrich.at || 0) >= MIRROR_ENRICH_RETRY_MS && now - Date.parse(r.createdAt || 0) < MIRROR_ENRICH_FOR_MS)
+  )).slice(0, MIRROR_ENRICH_MAX);
+  if (!due.length) return;
+  const ids = due.map((r) => r.testId);
+  const live = await liveRead(env, `query($i:[ID!]){ items(ids:$i, limit:50){ id updates(limit:10){ text_body created_at } } }`, { i: due.map((r) => r.liveId) });
+  const updatesOf = new Map((live.items || []).map((x) => [String(x.id), (x.updates || []).slice().reverse().map((u) => mirrorCleanUpdate(u.text_body)).filter(Boolean)]));
+  const C = MIRROR_ENRICH_COLS;
+  const hubD = await mondayApi(env, `query($i:[ID!],$c:[String!]){ items(ids:$i, limit:50){ id board{ id } column_values(ids:$c){ id text value } } }`,
+    { i: ids, c: Object.values(C) });
+  const hubCv = new Map((hubD.items || []).filter((x) => String(x.board?.id) === MIRROR_HUB).map((x) => [String(x.id), Object.fromEntries(x.column_values.map((c) => [c.id, c]))]));
+  for (const r of due) {
+    if (Date.now() > ctx.until || ctx.calls >= ctx.maxCalls) break;
+    const hub = hubCv.get(r.testId);
+    if (!hub) continue;
+    const { it, cvs } = inScope.get(r.liveId);
+    const desc = (cvs[C.desc]?.text || "").trim();
+    const ups = updatesOf.get(r.liveId) || [];
+    const updatesText = ups.join("\n\n");
+    const empty = (id) => !String(hub[id]?.text || "").trim();
+    const cols = {};
+    const found = empty(C.sku) || empty(C.photo) ? await mirrorFindProduct(env, mirrorSourceNames(it.name, desc, updatesText), log) : null;
+    if (found && empty(C.sku)) cols[C.sku] = { url: found.link, text: found.sku };
+    if (found?.photo && !/NoImageAvailable/i.test(found.photo) && empty(C.photo)) cols[C.photo] = { url: found.photo, text: "Photo" };
+    if (updatesText && empty(C.instr)) cols[C.instr] = { text: updatesText.slice(0, 2000) };
+    if (isFnsku(it.name)) {
+      if (empty(C.fnsku)) cols[C.fnsku] = it.name.trim();
+      const pname = (desc && desc.length <= 140 ? desc : found?.name) || "";
+      if (pname && empty(C.pname)) cols[C.pname] = pname;
+    }
+    const liveQty = num(cvs[C.qty]?.text);
+    const hubQty = String(hub[C.qty]?.text || "").trim();
+    const saysPlaceholder = /placeholder/i.test(updatesText);
+    if ((isPlaceholderQty(liveQty) || saysPlaceholder) && hubQty === String(cvs[C.qty]?.text || "").trim()) {
+      const q = mirrorParseQty(desc, updatesText);
+      if (q != null && q !== liveQty) cols[C.qty] = String(q);
+      else if (q == null && hubQty !== "") cols[C.qty] = "";   // a placeholder isn't a quantity: left empty ("Not set")
+    }
+    try {
+      if (Object.keys(cols).length) { await mirrorMutate(env, ctx, "change", { itemId: r.testId, cols }); ctx.counts.enriched = (ctx.counts.enriched || 0) + 1; }
+      const skuNow = !empty(C.sku) || !!cols[C.sku];
+      r.enrich = { v: MIRROR_ENRICH_V, at: Date.now(), done: skuNow && ups.length > 0, from: found?.from || null };
+      if (!skuNow) log.push(`${it.name}: no exact Sellercloud product found yet`);
+    } catch (e) { if (e.budget) break; ctx.counts.errors++; log.push(`details for live ${r.liveId}: ${e.message}`.slice(0, 200)); }
+  }
+}
+
 async function runMirror(env) {
   if (!mirrorOn(env) || !env.TOKEN_KV || !env.MONDAY_TOKEN) return { skipped: "off" };
   const held = await env.TOKEN_KV.get(MIRROR_LOCK);
@@ -5890,6 +6006,8 @@ async function runMirror(env) {
         ctx.counts.errors++; log.push(`live ${liveId}: ${e.message}`);
       }
     }
+    // 4. Fill in details the live board keeps outside its columns (Hub fields that are still empty only).
+    try { await mirrorEnrich(env, ctx, map, inScope, log); } catch (e) { ctx.counts.errors++; log.push(`details: ${e.message}`.slice(0, 200)); }
     await env.TOKEN_KV.put(MIRROR_MAP, JSON.stringify(map));
     const out = { at: new Date().toISOString(), seconds: Math.round((Date.now() - started) / 1000), inScope: inScope.size, ...ctx.counts, calls: ctx.calls, log: log.slice(0, 50), error: null };
     await env.TOKEN_KV.put(MIRROR_LAST, JSON.stringify(out));
