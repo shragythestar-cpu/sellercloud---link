@@ -1677,6 +1677,8 @@ function spreadUnits(total, n) {
   const base = Math.floor(Math.round(total) / n);
   return base < 1 ? null : [{ kits: n, perKit: base }];
 }
+// The Hub's "As is, 1 piece per kit" switch (Dec 3).
+const isAsIs = (q) => [true, 1, "1", "yes", "true"].includes(typeof q?.asIs === "string" ? q.asIs.trim().toLowerCase() : q?.asIs);
 const isByPound = (n) => /\bby\s+(the\s+)?lbs?\b/i.test(String(n || ""));
 function sizeFromName(n) {
   const m = String(n || "").match(/(\d+(?:\.\d+)?)\s*(oz|lbs?)\b/i);
@@ -1752,6 +1754,30 @@ async function productionPlan(env, q) {
   // bin total ÷ qty produced (Shragy, Nov 19; cookies and cream 1 lb = 0.1oz × 160). That includes a final with
   // no kit yet: it's set as 160 × the source's 0.1 product. The whole-pound route (the final as a kit of the pound
   // product itself) is only for a final that's already set up that way in Sellercloud.
+  // As is (Shragy, Dec 3: "this is a piece fro a piece we are sending the product as is"): the final is a kit of
+  // 1 x the source itself. No 0.1 break-down, no size or weight check. Kits = qty produced, capped at what the
+  // From bin holds (a warning says so); any pieces left stay in the bin. Final kit setup (zero-first) as usual.
+  if (isAsIs(q)) {
+    if (noSourceInBin) problems.push(`Bin ${fromBin} has no ${sourceSku}.`);
+    const cur = final.components;
+    if (cur.length && !(cur.length === 1 && cur[0].sku.toLowerCase() === sourceSku.toLowerCase()))
+      problems.push(`${finalSku} is already a kit of ${cur.map((c) => `${c.sku} × ${c.perKit}`).join(", ")}, not of ${sourceSku}.`);
+    const kits = binQty > 0 ? Math.min(produced, binQty) : null;
+    const short = kits != null && kits < produced ? produced - kits : 0;
+    const warnings = short ? [`Bin ${fromBin} has only ${binQty} of ${sourceSku}, so ${kits} kits are assembled, not ${produced}.`] : [];
+    const groups = kits ? [{ kits, perKit: 1 }] : null;
+    const left = kits != null ? binQty - kits : null;
+    steps.push(finalKitStep(cur, sourceSku, 1, 1, "piece"));
+    steps.push({ step: "assemble", qty: kits ?? produced, uses: kits, from: sourceSku, perKitRecipe: 1, perKitSize: 1, perKitActual: 1, groups,
+      leftover: left, leftoverStays: true,
+      summary: kits != null ? `${kits} kits × 1 ${sourceSku} each (as is), from bin ${fromBin}` + (left ? `; ${left} ${sourceSku} stay in the bin.` : ".") : null });
+    if ((kits ?? produced) > assembleMax(env)) problems.push(`At most ${assembleMax(env)} kit${assembleMax(env) === 1 ? "" : "s"} per press for now.`);
+    for (const st of steps) st.action = actionFor(st);
+    return { mode: "as is", asIs: true, needFinalSize: false, needSourceSize: false, source: { sku: sourceSku, name: source.name }, final: { sku: finalSku, name: final.name },
+      perFinal: 1, perSize: 1, fromBin: fromBin || null, binQty, produced: kits ?? produced, requested: produced, short, warnings, steps, problems, ok: problems.length === 0,
+      assemblyOn: assembleOn(env), maxQty: assembleMax(env) };
+  }
+
   const finalBridge = final.components.length === 1 && (isBridgeName(final.components[0].sku) || isBridgeName(final.components[0].name))
     ? final.components[0] : null;
   const finalOnPound = final.components.length === 1 && final.components[0].sku.toLowerCase() === sourceSku.toLowerCase();
@@ -2309,7 +2335,7 @@ async function withRunPer(body) {
 // removed once at the end. One run, one set of records under the main card; every card of the run is locked to it.
 // Only through the background run (POST /assemble/job); /assemble/plan shows it.
 const SPLIT_MAX = 6;
-const SPLIT_FEATURES = { splitOutputs: true, maxOutputs: SPLIT_MAX };
+const SPLIT_FEATURES = { splitOutputs: true, maxOutputs: SPLIT_MAX, asIs: true };
 // The run's outputs, checked and in a fixed form, or null when the body has none.
 function splitOutputs(env, body) {
   let raw = body?.outputs;
@@ -2362,7 +2388,8 @@ async function splitPlan(env, body, outs) {
   const total = outs.reduce((t, o) => t + o.qty, 0);
   const base = await productionPlan(env, { ...body, final: outs[0].final, produced: total, finalSize: outs[0].finalSize || body.finalSize });
   const problems = [...base.problems];
-  if (base.mode !== "pre-sized") problems.push("Split runs work for the 0.1 route only, not for a final that's a kit of the pound product itself.");
+  if (base.mode === "as is") problems.push("Split runs can't use As is yet. Turn As is off, or assemble each card on its own.");
+  else if (base.mode !== "pre-sized") problems.push("Split runs work for the 0.1 route only, not for a final that's a kit of the pound product itself.");
   const bridge = base.bridge || null;
   const per = base.perFinal ?? null;
   const fk0 = base.steps.find((x) => x.step === "final kit");
@@ -3752,7 +3779,8 @@ async function produceProduction(env, body) {
     : asm?.message || `${plan.final.sku} was already assembled.`;
   const stays = plan.steps.find((s) => s.step === "assemble" && s.leftoverStays)?.leftover || 0;
   return { done: true, status: "assembled", message: msg + (empty ? ` Removed this run's ${leftover} leftover ${plan.bridge.sku} from bin ${bBin}.` : "") +
-      (stays ? ` ${stays}${plan.mode === "pre-sized" ? ` ${plan.bridge.sku}` : ` lb of ${plan.source.sku}`} stay in bin ${fromBin}.` : ""),
+      (stays ? ` ${stays}${plan.mode === "pre-sized" ? ` ${plan.bridge.sku}` : plan.mode === "as is" ? ` ${plan.source.sku}` : ` lb of ${plan.source.sku}`} stay in bin ${fromBin}.` : "") +
+      (plan.mode === "as is" && plan.short ? ` Bin ${fromBin} had only ${plan.binQty}, so ${plan.produced} kits were assembled, not ${plan.requested}.` : ""),
     disassemble: dis, disassembledEarlier: !dis && plan.mode === "pre-sized" && !(plan.binQty > 0), assemble: asm, assembles: asms, groups, emptyLeftover: empty, leftover, leftInBin: stays,
     ...(outs && groups ? { outputs: groups.map((g) => ({ itemId: g.itemId, final: g.sku, qty: g.kits, toBin: g.toBin, perKit: g.perKit, state: "assembled" })) } : {}) };
 }
@@ -4118,7 +4146,7 @@ async function handle(request, env) {
         return json(plan);
       }
       const plan = await productionPlan(env, await withRunPer({ source: g("source"), final: g("final"), fromBin: g("fromBin"), produced: g("produced"),
-        finalSize: g("finalSize"), sourceSize: g("sourceSize"), itemId: g("itemId") }));
+        finalSize: g("finalSize"), sourceSize: g("sourceSize"), itemId: g("itemId"), asIs: g("asIs") }));
       // Whether the worker can remember finished steps here (the double-run guards rely on it).
       plan.savedStepsWork = await cacheWorks();
       plan.features = SPLIT_FEATURES;
