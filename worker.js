@@ -5301,7 +5301,21 @@ function nyRow(x) {
     created: nyPick(x, "createdOn", "CreatedOn") || "",
     starred: !!nyPick(x, "isStarred", "IsStarred"),
     completed: !!nyPick(x, "isCompleted", "IsCompleted"),
+    type: String(nyPick(x, "shipmentType", "ShipmentType", "channel", "Channel", "marketplace", "Marketplace", "platform", "Platform") ?? ""),
+    channel: nyChannel(x),
   };
+}
+// FBA or WFS (Dec 3, Shragy: "you need to add WFS too"). Nine Yards' shipment type, account or destination naming
+// Walmart / WFS means WFS; everything else is Amazon FBA.
+function nyChannel(x) {
+  const dest = nyPick(x, "destinationWarehouse", "DestinationWarehouse") || {};
+  const text = [nyPick(x, "shipmentType", "ShipmentType", "channel", "Channel", "marketplace", "Marketplace", "platform", "Platform"),
+    nyPick(x, "account", "Account"), nyPick(x, "marketplaceName", "MarketplaceName"), nyPick(dest, "name", "Name")]
+    .map((v) => (v == null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v))).join(" ");
+  if (/walmart|\bwfs\b/i.test(text)) return "WFS";
+  // Walmart fulfillment centers have number codes (Amazon's are letters + digit, like ABE8).
+  const code = String(nyPick(dest, "code", "Code") || "").trim();
+  return /^\d{3,}$/.test(code) ? "WFS" : "FBA";
 }
 async function nyList(env, query, max) {
   const rows = [];
@@ -5326,8 +5340,13 @@ async function nyRefresh(env, { force = false } = {}) {
     // Newest 300 of any status (for "shipped this week"), plus every open one (older open shipments too).
     const recent = await nyList(env, "", 300);
     const open = await nyList(env, NY_OPEN.map((st) => `Statuses=${st}`).join("&"), 500);
+    // WFS shipments, in case the plain list holds Amazon only. Read only; an unknown type value just adds nothing.
+    const wfs = [];
+    for (const t of ["WFS", "Walmart"]) {
+      try { wfs.push(...(await nyList(env, `ShipmentType=${t}`, 300))); } catch (_) { /* this type value isn't known to Nine Yards */ }
+    }
     const byId = new Map();
-    for (const x of [...recent, ...open]) { const r = nyRow(x); if (r.id != null) byId.set(String(r.id), r); }
+    for (const x of [...recent, ...open, ...wfs]) { const r = nyRow(x); if (r.id != null) byId.set(String(r.id), r); }
     const out = { at: new Date().toISOString(), shipments: [...byId.values()].sort((a, b) => String(b.created).localeCompare(String(a.created))), error: null };
     await env.TOKEN_KV.put(NY_DATA, JSON.stringify(out));
     return { connected: true, ...out };
