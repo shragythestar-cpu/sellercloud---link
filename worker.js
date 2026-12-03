@@ -2341,7 +2341,7 @@ async function withRunPer(body) {
 // removed once at the end. One run, one set of records under the main card; every card of the run is locked to it.
 // Only through the background run (POST /assemble/job); /assemble/plan shows it.
 const SPLIT_MAX = 6;
-const SPLIT_FEATURES = { splitOutputs: true, maxOutputs: SPLIT_MAX, asIs: true, asIsPer: true };
+const SPLIT_FEATURES = { splitOutputs: true, maxOutputs: SPLIT_MAX, asIs: true, asIsPer: true, asIsSplit: true };
 // The run's outputs, checked and in a fixed form, or null when the body has none.
 function splitOutputs(env, body) {
   let raw = body?.outputs;
@@ -2370,7 +2370,8 @@ function splitOutputs(env, body) {
     else if (fba && toBin.toLowerCase() !== fbaBin.toLowerCase()) problems.push(`Part ${n}: FBA parts always assemble into bin ${fbaBin}, not ${toBin}.`);
     ids.add(itemId.toLowerCase()); finals.add(final.toLowerCase());
     out.push({ itemId, final, qty, toBin, fba, main: itemId.toLowerCase() === main.toLowerCase(), key: `${main}#o${n}`,
-      ...(o.finalSize ? { finalSize: String(o.finalSize).trim().slice(0, 20) } : {}) });
+      ...(o.finalSize ? { finalSize: String(o.finalSize).trim().slice(0, 20) } : {}),
+      ...(o.asIsPer != null && String(o.asIsPer).trim() !== "" ? { asIsPer: String(o.asIsPer).trim().slice(0, 6) } : {}) });
   });
   if (!problems.length && !out.some((o) => o.main)) problems.push(`The main card ${main} must be one of the parts.`);
   if (problems.length) throw new HttpError(400, problems.join(" "));
@@ -2392,10 +2393,11 @@ async function splitGuard(itemId) {
 // The plan of a split run (READ-ONLY): the usual plan for the first part at the run's total, plus each other final.
 async function splitPlan(env, body, outs) {
   const total = outs.reduce((t, o) => t + o.qty, 0);
-  const base = await productionPlan(env, { ...body, final: outs[0].final, produced: total, finalSize: outs[0].finalSize || body.finalSize });
+  const base = await productionPlan(env, { ...body, final: outs[0].final, produced: total, finalSize: outs[0].finalSize || body.finalSize,
+    ...(isAsIs(body) ? { asIsPer: outs[0].asIsPer ?? body.asIsPer } : {}) });
+  if (base.mode === "as is") return splitAsIsPlan(env, body, outs, base, total);
   const problems = [...base.problems];
-  if (base.mode === "as is") problems.push("Split runs can't use As is yet. Turn As is off, or assemble each card on its own.");
-  else if (base.mode !== "pre-sized") problems.push("Split runs work for the 0.1 route only, not for a final that's a kit of the pound product itself.");
+  if (base.mode !== "pre-sized") problems.push("Split runs work for the 0.1 route only, not for a final that's a kit of the pound product itself.");
   const bridge = base.bridge || null;
   const per = base.perFinal ?? null;
   const fk0 = base.steps.find((x) => x.step === "final kit");
@@ -2434,6 +2436,60 @@ async function splitPlan(env, body, outs) {
   return { ...base, split: true, produced: total, final: { sku: outs[0].final, name: base.final?.name ?? null },
     outputs: outs.map((o, i) => ({ itemId: o.itemId, final: o.final, qty: o.qty, toBin: o.toBin, fba: o.fba, main: o.main, step: asms[i].summary })),
     splitGroups, steps, problems, ok: problems.length === 0, features: SPLIT_FEATURES };
+}
+// A split run As is (Shragy, Dec 3: "in a split there is no piece fro a piece please add"): every part is a kit of
+// N x the source itself (N = that part's pieces per kit, else the run's, else 1), taken straight from the From bin.
+// No 0.1 break-down, no size or weight check. All parts together must fit in the bin (no capping between parts);
+// pieces left over stay in the bin. READ-ONLY, like splitPlan.
+async function splitAsIsPlan(env, body, outs, base, total) {
+  const src = base.source.sku, fromBin = base.fromBin, binQty = base.binQty;
+  const problems = base.problems.filter((p) => !/not enough for one kit of|^At most \d+ kit|^Pieces per kit must/.test(p));
+  const fk0 = base.steps.find((x) => x.step === "final kit");
+  const fks = [], asms = [], groups = [];
+  let need = 0;
+  for (let i = 0; i < outs.length; i++) {
+    const o = outs[i];
+    const per = asIsPer({ asIsPer: o.asIsPer ?? body.asIsPer });
+    if (per == null) problems.push(`Part ${i + 1} (${o.final}): pieces per kit must be a whole number, 1 or more.`);
+    const p = per ?? 1;
+    let st;
+    if (i === 0) st = { ...fk0 };
+    else {
+      let fin;
+      try { fin = await kitDefinition(env, o.final, { final: true }); }
+      catch (e) { if (e.busy) throw e; problems.push(e.message || String(e)); fin = null; }
+      if (fin && !fin.exists) { problems.push(`${o.final} isn't a product in Sellercloud. Create it there first.`); fin = null; }
+      if (!fin) { fks.push({ step: "final kit", state: "different", current: [], want: null, sku: o.final, outKey: o.key, action: "stop" }); }
+      else {
+        if (fin.sellercloudSaid && !/is not a kit/i.test(fin.sellercloudSaid)) problems.push(`Couldn't read ${o.final}'s kit parts from Sellercloud (${fin.sellercloudSaid}). Try again in a minute.`);
+        const fc = fin.components;
+        if (fc.length && !(fc.length === 1 && fc[0].sku.toLowerCase() === src.toLowerCase()))
+          problems.push(`${o.final} is already a kit of ${fc.map((c) => `${c.sku} × ${c.perKit}`).join(", ")}, not of ${src}.`);
+        st = finalKitStep(fc, src, p, p, "piece");
+      }
+    }
+    if (st) { st.action = actionFor(st); fks.push({ ...st, sku: o.final, outKey: o.key }); }
+    if (o.qty > assembleMax(env)) problems.push(`Part ${i + 1}: at most ${assembleMax(env)} kit${assembleMax(env) === 1 ? "" : "s"} per press for now.`);
+    need += o.qty * p;
+    groups.push({ kits: o.qty, perKit: p, sku: o.final, toBin: o.toBin, itemId: o.itemId, key: o.key });
+    asms.push({ step: "assemble", sku: o.final, qty: o.qty, toBin: o.toBin, itemId: o.itemId, outKey: o.key, part: i + 1, from: src,
+      fromBin, perKitRecipe: p, perKitSize: p, perKitActual: p, uses: o.qty * p, groups: [{ kits: o.qty, perKit: p }], action: "assemble",
+      summary: `${o.qty} × ${o.final} at ${p} ${src} each (as is), into bin ${o.toBin}.` });
+  }
+  if (binQty != null && binQty > 0 && need > binQty)
+    problems.push(`Bin ${fromBin} has ${binQty} of ${src}, but the parts need ${need} (${groups.map((g) => `${g.kits} × ${g.perKit}`).join(" + ")}). Lower a part's qty or check the bin.`);
+  const left = binQty != null && need <= binQty ? binQty - need : null;
+  if (asms.length && left) Object.assign(asms[0], { leftover: left, leftoverStays: true });
+  const steps = [];
+  for (const st of base.steps) {
+    if (st.step === "final kit") steps.push(...fks);
+    else if (st.step === "assemble") steps.push(...asms);
+    else steps.push(st);
+  }
+  return { ...base, split: true, produced: total, requested: total, short: 0, warnings: [], uses: need,
+    final: { sku: outs[0].final, name: base.final?.name ?? null },
+    outputs: outs.map((o, i) => ({ itemId: o.itemId, final: o.final, qty: o.qty, toBin: o.toBin, fba: o.fba, main: o.main, piecesPerKit: groups[i].perKit, step: asms[i].summary })),
+    splitGroups: groups, steps, problems, ok: problems.length === 0, features: SPLIT_FEATURES };
 }
 // The run's body with its outputs in their checked form, for the job and the produce step.
 function splitBody(body, outs) {
@@ -3046,7 +3102,8 @@ async function jobAdvance(env, job) {
     let r;
     const outs = job.outputs || null, idx = job.setupIdx || 0;
     let sb = body;
-    if (outs) { sb = { ...body, final: outs[idx].final, toBin: outs[idx].toBin, produced: job.produced, finalSize: outs[idx].finalSize }; delete sb.outputs; }
+    if (outs) { sb = { ...body, final: outs[idx].final, toBin: outs[idx].toBin, produced: job.produced, finalSize: outs[idx].finalSize,
+      ...(outs[idx].asIsPer != null ? { asIsPer: outs[idx].asIsPer } : {}) }; delete sb.outputs; }
     try { r = await setupProduction(env, { ...sb, state: job.setupState || {} }); }
     catch (e) {
       if (e.busy) return busyWait(e);
@@ -3727,7 +3784,7 @@ async function produceProduction(env, body) {
         return { done: false, continue: true, status: "waiting for parts", message: `Waiting for Sellercloud to show this run's ${part} units in bin ${pBin} (shows ${Math.max(0, inBin - base)} of ${need}).`, disassemble: dis, groups, leftover };
       const gSku = g.sku || plan.final.sku, gTo = g.toBin ? await realBin(env, binName(g.toBin), "To") : toBin;
       asm = await assembleKit(env, {
-        sku: gSku, qty: g.kits, itemId: key, fromBin: pBin, toBin: gTo, source: part, perKit: plan.perFinal,
+        sku: gSku, qty: g.kits, itemId: key, fromBin: pBin, toBin: gTo, source: part, perKit: plan.mode === "as is" ? g.perKit : plan.perFinal,
         eachPerKit: g.perKit,
       });
       asms.push({ kits: g.kits, perKit: g.perKit, ...asm });
@@ -3778,7 +3835,9 @@ async function produceProduction(env, body) {
       assemble: asm, emptyLeftover: empty, leftover };
   }
   const total = groups ? groups.reduce((t, g) => t + g.kits * g.perKit, 0) : null;
-  const msg = outs && groups
+  const msg = outs && groups && plan.mode === "as is"
+    ? `Assembled ${groups.map((g) => `${g.kits} × ${g.sku} (${g.perKit} ${plan.source.sku} each) into bin ${g.toBin}`).join(", ")} in Skustack, as is from bin ${fromBin} (${total} in all).`
+    : outs && groups
     ? `Assembled ${groups.map((g) => `${g.kits} × ${g.sku} into bin ${g.toBin}`).join(", ")} in Skustack, ${groups[0].perKit} units of ${plan.bridge.sku} each from bin ${bBin} (${total} in all).`
     : groups && groups.length > 1 && plan.mode === "pre-sized"
     ? `Assembled ${plan.produced} × ${plan.final.sku} in Skustack, from bin ${bBin || fromBin} to bin ${toBin}: ${groups.map((g) => `${g.kits} with ${g.perKit}`).join(" and ")} units of ${plan.bridge.sku} (${total} in all).`
@@ -4136,6 +4195,7 @@ async function handle(request, env) {
       const outsRaw = pb ? pb.outputs : url.searchParams.get("outputs");
       if (outsRaw != null && outsRaw !== "") {
         const q = { source: g("source"), fromBin: g("fromBin"), itemId: g("itemId"), sourceSize: g("sourceSize"), finalSize: g("finalSize"), outputs: outsRaw,
+          asIs: g("asIs"), asIsPer: g("asIsPer"),
           sources: pb ? pb.sources : url.searchParams.getAll("sources") };
         const outs = splitOutputs(env, q);
         const plan = await splitPlan(env, await withRunPer(splitBody(q, outs)), outs);
