@@ -3808,13 +3808,14 @@ async function handle(request, env) {
     if (!ok) return json({ error: "Missing or wrong key." }, 401);
     return json(await mirrorStatus(env));
   }
-  if (p0 === "/nineyard/shipments" || p0 === "/nineyard/refresh") {
+  if (p0 === "/nineyard/shipments" || p0 === "/nineyard/refresh" || p0 === "/nineyard/shipment") {
     const want = p0 === "/nineyard/refresh" ? "POST" : "GET";
     if (request.method !== want) return json({ error: want === "POST" ? `Use POST for ${p0}.` : "Only GET is allowed here." }, 405);
     const k = (url.searchParams.get("key") || request.headers.get("X-App-Key") || "").trim();
     const ok = !!k && ((env.APP_KEY && safeEqual(k, env.APP_KEY.trim())) || (env.ASSEMBLE_KEY && safeEqual(k, env.ASSEMBLE_KEY.trim())));
     if (!ok) return json({ error: "Missing or wrong key." }, 401);
     if (p0 === "/nineyard/refresh") return json(await nyRefresh(env, { force: true }));
+    if (p0 === "/nineyard/shipment") return json(await nyShipmentItems(env, url.searchParams.get("id")));
     return json(await nyRead(env));
   }
   if (p0 === "/bins/contents") {
@@ -5356,6 +5357,60 @@ async function nyRefresh(env, { force = false } = {}) {
     return { connected: true, ...out };
   } finally {
     await env.TOKEN_KV.delete(NY_LOCK).catch(() => {});
+  }
+}
+// One shipment's products (Dec 3, Shragy: "you cant see what is in a shipment which products?"). READ ONLY:
+// GET /api/Shipping/GetShippingDetails. Kept 10 minutes per shipment in KV. Nine Yards' field names aren't documented,
+// so each line is read from the usual spellings; `fields` lists the names seen on the first line, for checking.
+const NY_ITEMS_MS = 10 * 60_000;
+function nyFindLines(d, depth = 0) {
+  if (depth > 4 || d == null) return [];
+  if (Array.isArray(d)) {
+    if (d.length && d.every((x) => x && typeof x === "object" && !Array.isArray(x))) {
+      const looksLikeLines = d.some((x) => Object.keys(x).some((k) => /sku|asin|qty|quantity/i.test(k)));
+      if (looksLikeLines) return d;
+    }
+    for (const x of d) { const r = nyFindLines(x, depth + 1); if (r.length) return r; }
+    return [];
+  }
+  if (typeof d === "object") {
+    for (const key of ["items", "Items", "skus", "Skus", "shipmentItems", "ShipmentItems", "shipmentDetails", "ShipmentDetails", "details", "Details", "lines", "Lines", "data", "Data"]) {
+      const r = nyFindLines(d[key], depth + 1); if (r.length) return r;
+    }
+    for (const v of Object.values(d)) { const r = nyFindLines(v, depth + 1); if (r.length) return r; }
+  }
+  return [];
+}
+function nyLine(x) {
+  const n = (...k) => { const v = nyPick(x, ...k); const num = Number(v); return v == null || v === "" || !Number.isFinite(num) ? null : num; };
+  return {
+    sku: String(nyPick(x, "sku", "Sku", "SKU", "msku", "MSKU", "sellerSku", "SellerSku", "merchantSku", "MerchantSku", "accountSku", "AccountSku") ?? ""),
+    fnsku: String(nyPick(x, "fnsku", "Fnsku", "FNSKU", "fnSku", "FnSku") ?? ""),
+    asin: String(nyPick(x, "asin", "Asin", "ASIN") ?? ""),
+    name: String(nyPick(x, "title", "Title", "productName", "ProductName", "itemName", "ItemName", "name", "Name", "description", "Description") ?? ""),
+    image: String(nyPick(x, "imageUrl", "ImageUrl", "imageURL", "image", "Image", "smallImage", "SmallImage", "picture", "Picture") ?? ""),
+    sent: n("quantityShipped", "QuantityShipped", "shippedQty", "ShippedQty", "qty", "Qty", "quantity", "Quantity", "totalQty", "TotalQty", "qtyShipped", "QtyShipped"),
+    received: n("quantityReceived", "QuantityReceived", "receivedQty", "ReceivedQty", "qtyReceived", "QtyReceived"),
+    boxed: n("boxedQty", "BoxedQty", "qtyInBoxes", "QtyInBoxes", "packedQty", "PackedQty"),
+  };
+}
+async function nyShipmentItems(env, id) {
+  if (!nyConfigured(env)) return { connected: false, message: "Nine Yards login isn't set up yet." };
+  const sid = String(id || "").trim();
+  if (!/^\d{1,12}$/.test(sid)) return { connected: true, error: "Missing shipment.", items: [] };
+  const cacheKey = `ny:ship:${sid}`;
+  const old = await env.TOKEN_KV.get(cacheKey, "json");
+  if (old?.at && Date.now() - Date.parse(old.at) < NY_ITEMS_MS) return { connected: true, ...old };
+  try {
+    const d = await nyGet(env, `/api/Shipping/GetShippingDetails?ShipmentHeaderID=${sid}`);
+    const raw = nyFindLines(d);
+    const items = raw.map(nyLine).filter((l) => l.sku || l.fnsku || l.asin || l.name);
+    const out = { at: new Date().toISOString(), id: sid, items, fields: raw[0] ? Object.keys(raw[0]).slice(0, 40) : [], error: null };
+    await env.TOKEN_KV.put(cacheKey, JSON.stringify(out), { expirationTtl: 3600 });
+    return { connected: true, ...out };
+  } catch (e) {
+    if (old) return { connected: true, ...old, error: e.message };
+    return { connected: true, id: sid, items: [], fields: [], error: e.message };
   }
 }
 async function nyRead(env) {
