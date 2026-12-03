@@ -2441,7 +2441,21 @@ async function splitPlan(env, body, outs) {
 // N x the source itself (N = that part's pieces per kit, else the run's, else 1), taken straight from the From bin.
 // No 0.1 break-down, no size or weight check. All parts together must fit in the bin (no capping between parts);
 // pieces left over stay in the bin. READ-ONLY, like splitPlan.
+// Parts of a split run already assembled: a confirmed assembly record, or a card the Hub shows as "Assembled in
+// Sellercloud" (body.assembledParts, item ids). They're skipped, never sent again, and don't count against the bin.
+async function finishedParts(body, outs) {
+  const said = new Set(listParam(body?.assembledParts).map((x) => x.toLowerCase()));
+  const out = new Set();
+  for (const o of outs) {
+    if (said.has(String(o.itemId).toLowerCase())) { out.add(o.key); continue; }
+    const h = await durable.match(doneKey(o.key)).catch(() => null);
+    let rec = null; try { rec = h ? JSON.parse(await h.text()) : null; } catch { rec = null; }
+    if (rec && rec.confirmed !== false && !rec.recipeUsed) out.add(o.key);
+  }
+  return out;
+}
 async function splitAsIsPlan(env, body, outs, base, total) {
+  const finished = RUN_KV ? await finishedParts(body, outs) : new Set();
   const src = base.source.sku, fromBin = base.fromBin, binQty = base.binQty;
   const problems = base.problems.filter((p) => !/not enough for one kit of|^At most \d+ kit|^Pieces per kit must/.test(p));
   const fk0 = base.steps.find((x) => x.step === "final kit");
@@ -2449,11 +2463,13 @@ async function splitAsIsPlan(env, body, outs, base, total) {
   let need = 0;
   for (let i = 0; i < outs.length; i++) {
     const o = outs[i];
+    const isDone = finished.has(o.key);
     const per = asIsPer({ asIsPer: o.asIsPer ?? body.asIsPer });
     if (per == null) problems.push(`Part ${i + 1} (${o.final}): pieces per kit must be a whole number, 1 or more.`);
     const p = per ?? 1;
     let st;
     if (i === 0) st = { ...fk0 };
+    else if (isDone) st = { step: "final kit", state: "ok", current: [], want: null };
     else {
       let fin;
       try { fin = await kitDefinition(env, o.final, { final: true }); }
@@ -2468,16 +2484,17 @@ async function splitAsIsPlan(env, body, outs, base, total) {
         st = finalKitStep(fc, src, p, p, "piece");
       }
     }
-    if (st) { st.action = actionFor(st); fks.push({ ...st, sku: o.final, outKey: o.key }); }
-    if (o.qty > assembleMax(env)) problems.push(`Part ${i + 1}: at most ${assembleMax(env)} kit${assembleMax(env) === 1 ? "" : "s"} per press for now.`);
-    need += o.qty * p;
+    if (st) { st.action = isDone ? "skip" : actionFor(st); fks.push({ ...st, sku: o.final, outKey: o.key, ...(isDone ? { alreadyAssembled: true } : {}) }); }
+    if (!isDone && o.qty > assembleMax(env)) problems.push(`Part ${i + 1}: at most ${assembleMax(env)} kit${assembleMax(env) === 1 ? "" : "s"} per press for now.`);
+    if (!isDone) need += o.qty * p;
     groups.push({ kits: o.qty, perKit: p, sku: o.final, toBin: o.toBin, itemId: o.itemId, key: o.key });
     asms.push({ step: "assemble", sku: o.final, qty: o.qty, toBin: o.toBin, itemId: o.itemId, outKey: o.key, part: i + 1, from: src,
-      fromBin, perKitRecipe: p, perKitSize: p, perKitActual: p, uses: o.qty * p, groups: [{ kits: o.qty, perKit: p }], action: "assemble",
-      summary: `${o.qty} × ${o.final} at ${p} ${src} each (as is), into bin ${o.toBin}.` });
+      fromBin, perKitRecipe: p, perKitSize: p, perKitActual: p, uses: o.qty * p, groups: [{ kits: o.qty, perKit: p }], action: isDone ? "skip" : "assemble",
+      ...(isDone ? { alreadyAssembled: true } : {}),
+      summary: isDone ? `${o.qty} × ${o.final}: already assembled, skipped.` : `${o.qty} × ${o.final} at ${p} ${src} each (as is), into bin ${o.toBin}.` });
   }
   if (binQty != null && binQty > 0 && need > binQty)
-    problems.push(`Bin ${fromBin} has ${binQty} of ${src}, but the parts need ${need} (${groups.map((g) => `${g.kits} × ${g.perKit}`).join(" + ")}). Lower a part's qty or check the bin.`);
+    problems.push(`Bin ${fromBin} has ${binQty} of ${src}, but the parts still to assemble need ${need} (${groups.filter((g) => !finished.has(g.key)).map((g) => `${g.kits} × ${g.perKit}`).join(" + ")}). Lower a part's qty or check the bin.`);
   const left = binQty != null && need <= binQty ? binQty - need : null;
   if (asms.length && left) Object.assign(asms[0], { leftover: left, leftoverStays: true });
   const steps = [];
@@ -2488,7 +2505,9 @@ async function splitAsIsPlan(env, body, outs, base, total) {
   }
   return { ...base, split: true, produced: total, requested: total, short: 0, warnings: [], uses: need,
     final: { sku: outs[0].final, name: base.final?.name ?? null },
-    outputs: outs.map((o, i) => ({ itemId: o.itemId, final: o.final, qty: o.qty, toBin: o.toBin, fba: o.fba, main: o.main, piecesPerKit: groups[i].perKit, step: asms[i].summary })),
+    outputs: outs.map((o, i) => ({ itemId: o.itemId, final: o.final, qty: o.qty, toBin: o.toBin, fba: o.fba, main: o.main, piecesPerKit: groups[i].perKit, step: asms[i].summary,
+      ...(finished.has(o.key) ? { alreadyAssembled: true } : {}) })),
+    alreadyAssembled: outs.filter((o) => finished.has(o.key)).map((o) => o.itemId), toAssemble: outs.filter((o) => !finished.has(o.key)).reduce((t, o) => t + o.qty, 0),
     splitGroups: groups, steps, problems, ok: problems.length === 0, features: SPLIT_FEATURES };
 }
 // The run's body with its outputs in their checked form, for the job and the produce step.
@@ -3100,7 +3119,19 @@ async function jobAdvance(env, job) {
   job.state = "running";
   if (job.phase === "setup") {
     let r;
-    const outs = job.outputs || null, idx = job.setupIdx || 0;
+    const outs = job.outputs || null;
+    let idx = job.setupIdx || 0;
+    if (outs) {
+      // Parts already assembled (kept after a Clear, or shown as assembled on their card) need no setup.
+      const fin = await finishedParts(body, outs);
+      while (idx < outs.length && fin.has(outs[idx].key)) idx++;
+      if (idx >= outs.length) {
+        for (const s of job.steps) if (s.phase === "setup") s.status = "done";
+        job.phase = "produce"; job.pendingTries = 0;
+        return 1500;
+      }
+      job.setupIdx = idx;
+    }
     let sb = body;
     if (outs) { sb = { ...body, final: outs[idx].final, toBin: outs[idx].toBin, produced: job.produced, finalSize: outs[idx].finalSize,
       ...(outs[idx].asIsPer != null ? { asIsPer: outs[idx].asIsPer } : {}) }; delete sb.outputs; }
@@ -3829,11 +3860,13 @@ async function produceProduction(env, body) {
   }
   let asm = null;
   const asms = [], indNotes = [];
+  const skipDone = outs && plan.mode === "as is" ? await finishedParts(body, outs) : new Set();
   if (!alreadyAsm && groups) {
     const part = plan.mode === "pre-sized" ? plan.bridge.sku : plan.source.sku;
     for (let i = 0; i < groups.length; i++) {
       const g = groups[i], key = gKey(i);
       if (await durable.match(doneKey(key))) continue; // this group is done
+      if (g.key && skipDone.has(g.key)) continue; // assembled before (the Hub shows that card as assembled)
       // Wait for Sellercloud to show the parts for the groups still to do in the From bin (Nov 19: right after
       // the break-down the stock check still saw 0 of the 0.1 product). Short reads; moves on once they're there.
       const need = groups.slice(i).reduce((t, x) => t + x.kits * x.perKit, 0);
@@ -4269,7 +4302,7 @@ async function handle(request, env) {
       const outsRaw = pb ? pb.outputs : url.searchParams.get("outputs");
       if (outsRaw != null && outsRaw !== "") {
         const q = { source: g("source"), fromBin: g("fromBin"), itemId: g("itemId"), sourceSize: g("sourceSize"), finalSize: g("finalSize"), outputs: outsRaw,
-          asIs: g("asIs"), asIsPer: g("asIsPer"),
+          asIs: g("asIs"), asIsPer: g("asIsPer"), assembledParts: pb ? pb.assembledParts : url.searchParams.get("assembledParts"),
           sources: pb ? pb.sources : url.searchParams.getAll("sources") };
         const outs = splitOutputs(env, q);
         const plan = await splitPlan(env, await withRunPer(splitBody(q, outs)), outs);
