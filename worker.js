@@ -5749,7 +5749,8 @@ function mirrorVal(cv, type) {
 }
 function mirrorWriteVal(type, val) {
   if (val === "" || val == null) return "";
-  if (type === "status") return { label: val };
+  // "Amazon Betty Bet" on the live board is the Hub's "FBA - Betty Bet" (his call, Dec 3).
+  if (type === "status") return { label: val === "Amazon Betty Bet" ? "FBA - Betty Bet" : val };
   if (type === "date") { const [date, time] = val.split(" "); return time ? { date, time } : { date }; }
   if (type === "long_text") return { text: val };
   return val; // text, numbers
