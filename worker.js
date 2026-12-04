@@ -3389,6 +3389,29 @@ async function startJob(env, body) {
   return { job: r.job, existing: !!r.existing };
 }
 
+// A stopped (needs-clear) split job no longer blocks the next Run once every part is settled: each part's record
+// is either gone (cleared) or confirmed assembled (kept, skipped by the next run), no break-down or leftover record
+// is open, and no final kit has stock waiting to be put back after a switch to Independent. Anything else stays
+// stopped until Shragy's Clear.
+async function forgetSettledSplitStop(env, itemId, outs) {
+  if (!env.JOBS) return false;
+  const g = await jobCall(env, "/get", { itemIds: [itemId] }).catch(() => null);
+  const j = g?.jobs?.[0];
+  if (!j || !j.needsClear || String(j.itemId).toLowerCase() !== itemId.toLowerCase()) return false;
+  if (!(await durable.match(lockKey("groups", itemId)))) return false;
+  if (await durable.match(doneKey(itemId))) return false;
+  for (let i = 1; i <= SPLIT_MAX; i++) {
+    const hit = await durable.match(doneKey(`${itemId}#o${i}`));
+    if (!hit) continue;
+    let rec = null; try { rec = JSON.parse(await hit.text()); } catch { rec = null; }
+    if (!rec || rec.confirmed === false || rec.recipeUsed) return false;
+  }
+  for (const k of ["disassembled", "disrec", "emptied", "leftover"]) if (await durable.match(lockKey(k, itemId))) return false;
+  for (const o of outs) if (o.final && (await readRec("indzero", String(o.final).trim()))) return false;
+  const r = await jobCall(env, "/forget", { itemId }).catch(() => null);
+  return !!r?.forgot;
+}
+
 // A split run in the background queue: every card of the run checked, marked and registered under the one job.
 async function startSplitJob(env, body, outs) {
   const itemId = String(body.itemId).trim();
@@ -3402,6 +3425,9 @@ async function startSplitJob(env, body, outs) {
       throw Object.assign(new HttpError(409, `Card ${o.itemId} is already in another kit run that hasn't finished.`), { job: a.job });
     }
   }
+  // Dec 4: a split run that stopped part way and was cleared before Clear also forgot the stopped job kept
+  // refusing every new Run with the old stop. A stop only blocks while one of its parts isn't settled.
+  await forgetSettledSplitStop(env, itemId, outs);
   for (const o of outs) {
     const m = await splitOf(o.itemId);
     if (o.main) { if (m) throw new HttpError(409, `Card ${o.itemId} is part of the split run on card ${m}.`); continue; }
