@@ -4173,7 +4173,7 @@ async function handle(request, env) {
   // The scan station lives in the Production Hub's FBM printing tab (Nov 25, Shragy: "i need it in the hub only").
   if (p0 === "/scan") return new Response("The scan station is in the Production Hub, tab FBM printing.", { status: 410, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
   if (p0.startsWith("/labels/")) {
-    const wantPost = p0 === "/labels/downloaded" || p0 === "/labels/file-link" || p0 === "/labels/printed" || p0 === "/labels/unprinted" || p0 === "/labels/link" || p0 === "/labels/check" || p0 === "/labels/aside" || p0 === "/labels/sku-link";
+    const wantPost = p0 === "/labels/downloaded" || p0 === "/labels/file-link" || p0 === "/labels/printed" || p0 === "/labels/unprinted" || p0 === "/labels/link" || p0 === "/labels/check" || p0 === "/labels/aside" || p0 === "/labels/sku-link" || p0 === "/labels/delete";
     if (request.method !== (wantPost ? "POST" : "GET")) return json({ error: wantPost ? `Use POST for ${p0}.` : "Only GET is allowed here." }, 405);
     const k = (url.searchParams.get("key") || request.headers.get("X-App-Key") || "").trim();
     const ok = !!k && ((env.ASSEMBLE_KEY && safeEqual(k, env.ASSEMBLE_KEY.trim())) || (env.APP_KEY && safeEqual(k, env.APP_KEY.trim())));
@@ -5159,6 +5159,18 @@ async function labelsRoute(request, env, path, url) {
       link.searchParams.set("batchId", batchId); link.searchParams.set("exp", String(exp)); link.searchParams.set("sig", sig);
       return json({ url: link.toString(), expiresAt: new Date(exp * 1000).toISOString(), size: batch.fileSize || null, filename: labelsFilename(batch) });
     }
+    case "/labels/delete": {
+      // Dec 4 (Shragy: "any label uploaded we should havew the option to delete"): removes one uploaded batch, its
+      // lines, its printed marks and its PDF. The Hub asks to confirm and checks Labels Edit first. A short record
+      // of what was deleted (and by whom) is kept in deleted_batches.
+      let body = {};
+      try { body = (await request.json()) || {}; } catch {}
+      const batchId = String(body.batchId || "").trim();
+      if (!/^[A-Za-z0-9._-]{1,80}$/.test(batchId)) return json({ error: "batchId is needed." }, 400);
+      const r = await labelsCall(env, "/delete", { batchId, by: String(body.by || "").trim().slice(0, 100) || "Someone" });
+      if (env.TOKEN_KV) { try { await env.TOKEN_KV.delete(labelFileKey(batchId)); } catch {} }
+      return json({ ok: true, batchId, deleted: r.deleted || null });
+    }
     case "/labels/downloaded": {
       let body = {};
       try { body = (await request.json()) || {}; } catch {}
@@ -5811,6 +5823,9 @@ export class LabelStore {
     this.sql.exec("CREATE TABLE IF NOT EXISTS upc_links (upc TEXT NOT NULL, sku TEXT NOT NULL, by TEXT, at TEXT, PRIMARY KEY (upc, sku))");
     // Label checks (Nov 26): one row per checked package, so several Checks running at once never overwrite each other.
     this.sql.exec("CREATE TABLE IF NOT EXISTS checks (date TEXT NOT NULL, id TEXT NOT NULL, v TEXT NOT NULL, PRIMARY KEY (date, id))");
+    // Deleted batches (Dec 4): what was removed, when and by whom.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS deleted_batches (batch_id TEXT NOT NULL, date TEXT, platform TEXT, labels INTEGER, units INTEGER,
+      total_cost REAL, deleted_at TEXT NOT NULL, by TEXT)`);
   }
   lineRow(l) {
     return { sku: l.sku, productName: l.product_name, qty: l.qty, carrier: l.carrier, service: l.service, tracking: l.tracking, cost: l.cost, orderId: l.order_id, page: l.page };
@@ -5864,6 +5879,17 @@ export class LabelStore {
       if (!b) return out({ error: "No batch with that batchId." }, 404);
       const lines = this.sql.exec("SELECT * FROM lines WHERE batch_id = ? ORDER BY idx", body.batchId).toArray().map((l) => this.lineRow(l));
       return out({ batch: { ...this.withCarrier(b, lines), lines } });
+    }
+    if (path === "/delete") {
+      const b = this.sql.exec("SELECT * FROM batches WHERE batch_id = ?", body.batchId).toArray()[0];
+      if (!b) return out({ error: "That label batch isn't there any more." }, 404);
+      const at = new Date().toISOString();
+      this.sql.exec("INSERT INTO deleted_batches (batch_id, date, platform, labels, units, total_cost, deleted_at, by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        b.batch_id, b.date, b.platform || "", b.labels, b.units, b.total_cost, at, body.by || "");
+      this.sql.exec("DELETE FROM lines WHERE batch_id = ?", body.batchId);
+      this.sql.exec("DELETE FROM printed WHERE batch_id = ?", body.batchId);
+      this.sql.exec("DELETE FROM batches WHERE batch_id = ?", body.batchId);
+      return out({ ok: true, deleted: { batchId: b.batch_id, date: b.date, labels: b.labels, units: b.units, totalCost: b.total_cost, deletedAt: at } });
     }
     if (path === "/downloaded") {
       const b = this.sql.exec("SELECT downloads FROM batches WHERE batch_id = ?", body.batchId).toArray()[0];
