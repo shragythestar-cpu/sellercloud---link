@@ -3412,6 +3412,113 @@ async function forgetSettledSplitStop(env, itemId, outs) {
   return !!r?.forgot;
 }
 
+// ---- Disassemble (Dec 4, Shragy: "we need to add a option to only disassemble ... take a 2 pack and make it to a 1 pack
+// or we have a display of a few items and devide into separate items"). A kit in Sellercloud is broken into its parts:
+// the packs come out of the From bin and the parts go into the To bin (Sellercloud puts all parts in one bin).
+// One press = one runId = at most one disassemble call, ever. Only products that are already kits can be broken down.
+async function disassemblePlan(env, body) {
+  const sku = String(body.sku || "").trim(), qty = Number(body.qty), fromBin = String(body.fromBin || "").trim();
+  const toBinIn = String(body.toBin || "").trim() || fromBin;
+  if (!sku) throw new HttpError(400, "sku is needed.");
+  const def = await kitDefinition(env, sku, { final: true });
+  if (!def.exists) return { ok: false, problems: [`No product with SKU ${sku} in Sellercloud.`], sku };
+  const out = { sku, name: def.name, isKit: def.isKit, components: def.components, fromBin, toBin: toBinIn, qty: qty > 0 ? qty : null,
+    assemblyOn: assembleOn(env), problems: [], inFromBin: null, independent: null, dependency: null };
+  if (!def.isKit) out.problems.push(`${sku} isn't a kit in Sellercloud, so there's nothing to break it into. Set up its kit parts in Sellercloud first.`);
+  if (fromBin) {
+    try { out.fromBin = await realBin(env, fromBin, "Takes from"); } catch (e) { out.problems.push(e.message); }
+  } else out.problems.push("Pick the bin the packs come from.");
+  if (toBinIn) { try { out.toBin = await realBin(env, toBinIn, "Puts into"); } catch (e) { out.problems.push(e.message); } }
+  if (fromBin && !out.problems.length) out.inFromBin = await binQtyOf(env, sku, out.fromBin);
+  if (!(qty > 0) || !Number.isInteger(qty)) out.problems.push("Enter how many to break down (a whole number).");
+  else if (out.inFromBin != null && out.inFromBin < qty) out.problems.push(`Bin ${out.fromBin} has ${out.inFromBin} of ${sku}, fewer than ${qty}.`);
+  if (def.isKit) {
+    try { const dto = await kitToolLoad(env, sku); const o = Number(dto?.General?.InventoryDependentOption);
+      out.independent = o === KIT_INDEPENDENT; out.dependency = o === KIT_INDEPENDENT ? "Independent" : DEP_NAMES[o] || null; } catch { out.independent = null; }
+  }
+  out.parts = def.components.map((c) => ({ ...c, total: qty > 0 ? c.perKit * qty : null }));
+  out.ok = out.problems.length === 0 && out.assemblyOn;
+  if (!out.assemblyOn) out.problems.push("Sellercloud writes are switched off (ASSEMBLE_ENABLED).");
+  return out;
+}
+
+async function disassembleLog(entry) {
+  const list = (await readRec("dislog", "all")) || [];
+  list.unshift(entry);
+  await putRec("dislog", "all", list.slice(0, 200));
+}
+
+// Reads the bins again for a sent disassemble and settles its record (never sends anything).
+async function disassembleCheck(env, runId, waitMs = 0) {
+  const rec = await readRec("disrun", runId);
+  if (!rec) return { found: false };
+  if (rec.state === "done" || rec.state === "failed") return { found: true, ...rec };
+  const read = async () => {
+    const kit = await binQtyOf(env, rec.sku, rec.fromBin);
+    const parts = {};
+    await pool(rec.parts, 3, async (p) => { parts[p.sku] = await binQtyOf(env, p.sku, rec.toBin); });
+    return { kit, parts };
+  };
+  const until = Date.now() + waitMs;
+  let after = await read();
+  const movedOf = (a) => rec.before.kit - a.kit === rec.qty && rec.parts.every((p) => a.parts[p.sku] - rec.before.parts[p.sku] === p.perKit * rec.qty);
+  const nothingOf = (a) => a.kit === rec.before.kit && rec.parts.every((p) => a.parts[p.sku] === rec.before.parts[p.sku]);
+  while (!movedOf(after) && Date.now() < until && !timeUp()) { await sleep(4000); after = await read(); }
+  rec.after = after; rec.checkedAt = Date.now();
+  if (movedOf(after)) {
+    rec.state = "done"; rec.message = `Broke down ${rec.qty} × ${rec.sku} from bin ${rec.fromBin} into ${rec.parts.map((p) => `${p.perKit * rec.qty} × ${p.sku}`).join(", ")} in bin ${rec.toBin}.`;
+  } else if (rec.error && nothingOf(after) && Date.now() - rec.sentAt > 60_000) {
+    rec.state = "failed"; rec.message = `Sellercloud didn't break down ${rec.sku}. It said: ${rec.error}`;
+  } else {
+    rec.state = "checking";
+    rec.message = `Sellercloud hasn't shown the break-down in the bins yet (bin ${rec.fromBin}: ${after.kit} of ${rec.sku}, was ${rec.before.kit}). Nothing will be sent again.`;
+  }
+  await putRec("disrun", runId, rec);
+  if (rec.state !== "checking" && !rec.logged) {
+    rec.logged = true; await putRec("disrun", runId, rec);
+    await disassembleLog({ runId, at: rec.sentAt, by: rec.by, sku: rec.sku, name: rec.name, qty: rec.qty, fromBin: rec.fromBin, toBin: rec.toBin,
+      parts: rec.parts.map((p) => ({ sku: p.sku, qty: p.perKit * rec.qty })), itemId: rec.itemId, state: rec.state, message: rec.message }).catch(() => {});
+  }
+  return { found: true, ...rec };
+}
+
+async function disassembleRun(env, body) {
+  if (!assembleOn(env)) throw new HttpError(403, "Sellercloud writes are switched off. They turn on once ASSEMBLE_ENABLED is set to yes.");
+  if (!RUN_KV) throw needKv();
+  const runId = String(body.runId || "").trim();
+  if (!/^[\w-]{8,64}$/.test(runId)) throw new HttpError(400, "runId is needed.");
+  // The same press again (double click, retry after no answer): never a second call, only a fresh read.
+  if (await readRec("disrun", runId)) return await disassembleCheck(env, runId, 8000);
+  const plan = await disassemblePlan(env, body);
+  if (!plan.ok) throw Object.assign(new HttpError(409, plan.problems.join(" ") || "This break-down can't run."), { plan });
+  const sku = plan.sku;
+  if (await isLocked("disasm-sku", sku)) throw new HttpError(409, `${sku} is already being broken down. Wait a minute.`);
+  await lock("disasm-sku", sku, 120);
+  try {
+    // Sellercloud only breaks down Independent kits: switch it first (empties and puts back its bins if needed).
+    const ind = await ensureIndependent(env, sku, `disassemble ${runId}`);
+    if (!ind.ok) throw new HttpError(409, ind.error || `${sku} couldn't be changed to an Independent kit.`);
+    const before = { kit: await binQtyOf(env, sku, plan.fromBin), parts: {} };
+    if (before.kit < plan.qty) throw new HttpError(409, `Bin ${plan.fromBin} now has ${before.kit} of ${sku}, fewer than ${plan.qty}. Nothing was broken down.`);
+    await pool(plan.components, 3, async (c) => { before.parts[c.sku] = await binQtyOf(env, c.sku, plan.toBin); });
+    const rec = { runId, sku, name: plan.name, qty: plan.qty, fromBin: plan.fromBin, toBin: plan.toBin, parts: plan.components.map((c) => ({ sku: c.sku, name: c.name, perKit: c.perKit })),
+      before, by: body.userName || body.userId || null, itemId: body.itemId || null, sentAt: Date.now(), state: "sending", error: null, switched: ind.changed || null };
+    await putRec("disrun", runId, rec);
+    try {
+      await soapCall(env, SOAP_DISASSEMBLE,
+        `<KitParentProductID>${xmlEsc(sku)}</KitParentProductID>` +
+        `<QtyToDisAssemble>${plan.qty}</QtyToDisAssemble>` +
+        `<DisAssembleIntoWarehouseID>${assembleWarehouse(env)}</DisAssembleIntoWarehouseID>` +
+        `<DestinationBinName>${xmlEsc(plan.toBin)}</DestinationBinName>` +
+        `<OriginalBinName>${xmlEsc(plan.fromBin)}</OriginalBinName>` +
+        (await expiryXml(env, SOAP_DISASSEMBLE)));
+    } catch (e) { rec.error = e.message || String(e); }
+    rec.state = "checking";
+    await putRec("disrun", runId, rec);
+    return await disassembleCheck(env, runId, rec.error ? 8000 : 40000);
+  } finally { await unlock("disasm-sku", sku); }
+}
+
 // A split run in the background queue: every card of the run checked, marked and registered under the one job.
 async function startSplitJob(env, body, outs) {
   const itemId = String(body.itemId).trim();
@@ -4077,7 +4184,8 @@ async function handle(request, env) {
   }
   const isAssemble = p0 === "/assemble";
   const isPost = isAssemble || p0 === "/assemble/setup" || p0 === "/assemble/produce" || p0 === "/assemble/refresh" || p0 === "/assemble/clear"
-    || p0 === "/assemble/job/cancel" || p0 === "/assemble/job/ack" || p0 === "/assemble/create-product" || p0 === "/assemble/ship-out";
+    || p0 === "/assemble/job/cancel" || p0 === "/assemble/job/ack" || p0 === "/assemble/create-product" || p0 === "/assemble/ship-out"
+    || p0 === "/assemble/disassemble" || p0 === "/assemble/disassemble/plan" || p0 === "/assemble/disassemble/check";
   const okMethod = p0 === "/assemble/job" || p0 === "/assemble/plan" ? ["GET", "POST"].includes(request.method) : isPost ? request.method === "POST" : request.method === "GET";
   if (!okMethod)
     return json({ error: isPost ? `Use POST for ${p0}.` : "Only GET is allowed here." }, 405);
@@ -4361,6 +4469,25 @@ async function handle(request, env) {
       let body = {};
       try { body = (await request.json()) || {}; } catch {}
       return json(await shipOut(env, body));
+    }
+
+    case "/assemble/disassemble/plan":
+    case "/assemble/disassemble":
+    case "/assemble/disassemble/check": {
+      let body;
+      try { body = (await request.json()) || {}; } catch { return json({ error: "Send the details as JSON." }, 400); }
+      if (p0 === "/assemble/disassemble/plan") return json(await disassemblePlan(env, body));
+      deadline = callStart + 58_000;
+      if (p0 === "/assemble/disassemble/check") {
+        const runId = String(body.runId || "").trim();
+        if (!runId) return json({ error: "runId is needed." }, 400);
+        return json(await disassembleCheck(env, runId, 20000));
+      }
+      try { return json(await disassembleRun(env, body)); }
+      catch (e) { return json({ error: e.message || String(e), ...(e.plan ? { plan: e.plan } : {}), ...(e.busy ? { busy: true } : {}) }, e instanceof HttpError ? e.status : 500); }
+    }
+    case "/assemble/disassemble/log": {
+      return json({ entries: (await readRec("dislog", "all")) || [] });
     }
 
     case "/assemble/clear": {
