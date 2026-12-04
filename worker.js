@@ -4381,6 +4381,8 @@ async function handle(request, env) {
       }
       const had = [];
       for (const k of keys) { if (await durable.match(k)) had.push(new URL(k.url).pathname.split("/")[1]); await durable.delete(k); }
+      // Dec 4: the stopped job goes too (its finished parts stay in the kept records), so the Hub opens on the plan again.
+      if (kept.length && env.JOBS) await jobCall(env, "/forget", { itemId }).catch(() => null);
       if (kept.length) return json({ cleared: true, itemId, had: [...new Set(had)], kept,
         message: `Cleared the parts that didn't finish. Kept ${kept.join(", ")} as assembled, so the next Run does only the rest. Check Sellercloud first.` });
       if (env.JOBS) await jobCall(env, "/forget", { itemId }).catch(() => null);
