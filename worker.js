@@ -987,6 +987,99 @@ async function runSyncOnce(env, { dry = false, seconds = 20, yieldSince = 0, sta
   return summary;
 }
 
+// ───────────────────────── Refresh now (the Hub's "Refresh Sellercloud" button) ─────────────────────────
+// Dec 7: the full sync step rewrote every row it checked, so one press could run past the Hub's 50 s wait; the Hub
+// then gave up, Cloudflare cut the run off before it saved where it was, and the next press started over. A press now
+// runs its own quick pass in short steps (about 12 s each): it reads the catalog pages, adds new products and rewrites
+// only rows whose numbers, name, UPC or photo changed. Out-of-stock moves stay with the timed sync (every 30 min), and
+// the timed sync's own progress is never touched. Writes only to the Sellercloud Products board.
+const MANUAL_KEY = "manual-refresh-v1";
+async function runManualRefresh(env, { start = false, seconds = 12 } = {}) {
+  if (await caches.default.match(SYNC_LOCK).catch(() => null)) return { skipped: true, message: "Another copy from Sellercloud is running. Waiting for it to finish…" };
+  await caches.default.put(SYNC_LOCK, new Response("1", { headers: { "cache-control": "max-age=180" } })).catch(() => {});
+  try { return await manualRefreshOnce(env, start, seconds); }
+  finally { await caches.default.delete(SYNC_LOCK).catch(() => {}); }
+}
+async function manualRefreshOnce(env, start, seconds) {
+  subrequests = 0;
+  const scAtStart = scCalls;
+  const started = Date.now();
+  let st = start ? null : await sharedGet(env, MANUAL_KEY);
+  if (st && st.done && !start) return { state: st };
+  if (!st || st.done) st = { page: 1, pageSize: 50, checked: 0, total: null, created: 0, updated: 0, done: false, at: Date.now() };
+  const budget = parseInt(env.SUBREQUEST_LIMIT || "900", 10);
+  const scMax = Math.max(20, parseInt(env.SYNC_MAX_CALLS || "300", 10) || 300);
+  const boardId = syncBoardId(env);
+  const board = await readBoard(env, boardId);
+  const companyId = await warehouseCompanyIdForSync(env);
+  const products = [];
+  let stoppedBusy = null;
+  const room = () => Math.min(budget - subrequests - Math.ceil((products.length + 1) / 20) - 5, scMax - (scCalls - scAtStart));
+  while (room() > 2 && Date.now() - started < seconds * 1000) {
+    const data = await scGet(env, "/catalog", { companyID: companyId ? [companyId] : undefined, physicalQtyFrom: 1, pageNumber: st.page, pageSize: st.pageSize });
+    if (data.TotalResults != null) st.total = data.TotalResults;
+    const list = (data.Items || []).filter((p) => companyMatches(env, p));
+    const pageProducts = list.map((p) => {
+      const ex = board.items.get(String(p.ID ?? "").trim().toLowerCase());
+      const same = ex && ex.sellable !== "" && num(ex.total) === num(p.InventoryAvailableQty) && num(ex.physical) === num(p.PhysicalQty);
+      return { p, counted: same ? num(ex.sellable) : null, need: !same };
+    });
+    const toLookUp = pageProducts.filter((x) => x.need);
+    if (Math.max(0, room() - 1) < toLookUp.length) break;
+    let busyHit = null;
+    await pool(toLookUp, 4, async (x) => {
+      if (busyHit) return;
+      try { x.counted = await countedQty(env, String(x.p.ID)); } catch (e) { x.counted = null; if (e.busy) busyHit = e; }
+    });
+    if (busyHit) { stoppedBusy = busyHit.message; break; }
+    products.push(...pageProducts);
+    st.page++;
+    st.checked += pageProducts.length;
+    if ((data.Items || []).length < st.pageSize) { st.done = true; break; }
+  }
+  const urlTemplate = env.SC_PRODUCT_URL || "https://lgd.delta.sellercloud.com/catalog/catalog-details.aspx?ID={sku}";
+  const url = (sku) => urlTemplate.replace("{sku}", encodeURIComponent(sku));
+  const stamp = nowStamp();
+  const muts = [];
+  for (const { p, counted } of products) {
+    const sku = String(p.ID ?? "").trim();
+    if (!sku) continue;
+    const existing = board.items.get(sku.toLowerCase());
+    const inStock = counted !== null ? counted > 0 : num(p.InventoryAvailableQty) > 0;
+    const group = inStock ? board.inStock : board.outStock;
+    const name = (p.ProductName || sku).slice(0, 255);
+    const cols = {
+      [COLS.total]: String(num(p.InventoryAvailableQty)),
+      [COLS.physical]: String(num(p.PhysicalQty)),
+      [COLS.sellable]: counted === null ? "" : String(counted),
+      [COLS.upc]: p.UPC ? String(p.UPC) : "",
+      [COLS.changed]: stamp,
+    };
+    if (p.ImageUrl && (!existing || existing.photo !== p.ImageUrl)) cols[COLS.photo] = { url: p.ImageUrl, text: "Photo" };
+    cols[COLS.link] = { url: url(sku), text: sku };
+    if (!existing) {
+      cols[COLS.sku] = sku;
+      muts.push(`create_item(board_id:${boardId}, group_id:${gql(group)}, item_name:${gql(name)}, column_values:${gql(JSON.stringify(cols))}){id}`);
+      board.items.set(sku.toLowerCase(), { id: null, group });
+      st.created++;
+      continue;
+    }
+    const same = existing.name === name && existing.group === group && existing.total === cols[COLS.total] && existing.physical === cols[COLS.physical]
+      && existing.sellable === cols[COLS.sellable] && existing.upc === cols[COLS.upc] && !cols[COLS.photo];
+    if (same) continue;
+    if (existing.name !== name) cols.name = name;
+    muts.push(`change_multiple_column_values(board_id:${boardId}, item_id:${existing.id}, column_values:${gql(JSON.stringify(cols))}){id}`);
+    if (existing.group !== group) muts.push(`move_item_to_group(item_id:${existing.id}, group_id:${gql(group)}){id}`);
+    st.updated++;
+  }
+  for (let i = 0; i < muts.length; i += 20) {
+    const chunk = muts.slice(i, i + 20).map((m, k) => `m${k}: ${m}`).join("\n");
+    await mondayApi(env, `mutation {\n${chunk}\n}`);
+  }
+  await sharedPut(env, MANUAL_KEY, st, 3600);
+  return { state: st, stoppedBusy, seconds: Math.round((Date.now() - started) / 100) / 10, sellercloudCalls: scCalls - scAtStart };
+}
+
 // ───────────────────────── Ask the crew for items (Google Chat) ─────────────────────────
 //   CHAT_WEBHOOK (Secret) the Google Chat space's incoming webhook URL. The worker posts ONLY there.
 const CHAT_PREFIX = "https://chat.googleapis.com/v1/spaces/";
@@ -4700,12 +4793,15 @@ async function handle(request, env) {
       try { body = (await request.json()) || {}; } catch {}
       const sku = String(body.sku || url.searchParams.get("sku") || "").trim();
       if (sku) return json(await refreshOne(env, sku));
-      const out = await runSync(env, { seconds: 14, startNew: body.start === true || url.searchParams.get("start") === "1" });
+      // Its own quick pass in short steps (runManualRefresh): new and changed products only, each step well
+      // inside the Hub's wait. pass.{checked,total} keep the shape the Hub's progress bar reads.
+      const out = await runManualRefresh(env, { start: body.start === true || url.searchParams.get("start") === "1" });
       if (out.skipped) return json({ continue: true, waiting: true, message: out.message });
-      const finished = !!out.pass?.finished;
-      return json({ ...out, continue: !finished && !out.thisRun?.stoppedBusy, finished,
-        message: finished ? `Refresh finished: ${out.pass.checked} products checked.`
-          : out.thisRun?.stoppedBusy ? "Sellercloud is busy; press Refresh again in a minute." : `Refreshing… ${out.pass.checked}${out.pass.total ? " of " + out.pass.total : ""} products checked.` });
+      const s = out.state, finished = !!s.done;
+      const pass = { checked: s.checked, total: s.total, finished, created: s.created, updated: s.updated };
+      return json({ pass, seconds: out.seconds, continue: !finished && !out.stoppedBusy, finished,
+        message: finished ? `Refresh finished: ${s.checked} products checked, ${s.created} added, ${s.updated} updated.`
+          : out.stoppedBusy ? "Sellercloud is busy; press Refresh again in a minute." : `Refreshing… ${s.checked}${s.total ? " of " + s.total : ""} products checked.` });
     }
 
     case "/assemble/bridge": {
