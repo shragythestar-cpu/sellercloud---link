@@ -5530,6 +5530,141 @@ async function labelsAddScSkus(env, day, date) {
     l.scSku = v && !v.startsWith("?") && lRealSku(v) ? v : null;
   }
 }
+// Dec 9 (Shragy: a Temu label file mixed HERSHEY'S KISSES Butterbeer 18 oz and 9 oz; "i want to know what caused it and
+// make sure it does not happen going foward"). A label line carries only the Temu listing title, and the variants of one
+// listing (9 oz and 18 oz, 1 and 2 pack) share that title, so the title can't say which product a label is for. The
+// title-learned SKU above either picked one variant for all of them or (samples disagreeing) none, and the Hub then put
+// every variant of the title in one print group. Now each line takes its product from its own Temu order in Sellercloud:
+// the Temu SKU ID (ProductIDOriginal) and the Sellercloud SKU of that order's item. Read only in Sellercloud; each order
+// is read once and kept per day in KV (labels:ordsku:v1:<date>), filled by the 2-minute timer, the day load and Check.
+// A line whose order isn't read yet, or can't be tied to one product, is marked pend and the Hub doesn't print it.
+const LORD_KEY = (date) => "labels:ordsku:v1:" + date;
+const LVAR_KEY = "labels:titlevars:v1";
+const lNormTitle = (t) => String(t || "").toLowerCase().replace(/[^a-z0-9]+/g, ""); // "HERSHEY'S" and "HERSHEY S" alike
+async function labelsOrdMap(env, date) {
+  try { return (env.TOKEN_KV && (await env.TOKEN_KV.get(LORD_KEY(date), "json"))) || {}; } catch { return {}; }
+}
+// One Sellercloud order (or the parts of a split order) -> [[temuSkuId, scSku, qty, title]].
+function labelsOrdEntry(orders) {
+  const items = [];
+  for (const o of orders) for (const i of o.Items || o.OrderItems || []) {
+    if (!i) continue;
+    const s = String(i.ProductID || i.SKU || "").trim(), t = String(i.ProductIDOriginal || "").trim();
+    if (!s && !t) continue;
+    items.push([t, s, Number(i.Qty ?? i.Quantity) || 0, lNormTitle(i.DisplayName || i.ProductName).slice(0, 140)]);
+  }
+  return { i: items, n: orders.length, c: orders.every((o) => Number(o.CompanyID) === TEMUSHIP_COMPANY) ? 1 : 0, at: Date.now() };
+}
+// Orders from Sellercloud into the map: ones never read, and "not in Sellercloud" ones after 15 minutes.
+function labelsOrdNeed(ids, map) {
+  const now = Date.now();
+  return ids.filter((x) => { const e = map[x]; return !e || (!Array.isArray(e.i) && now - (e.x || 0) > 15 * 60_000); });
+}
+function labelsOrdPut(map, asked, orders) {
+  const by = new Map();
+  for (const o of orders || []) { const k = String(o.OrderSourceOrderID || "").trim(); if (!k) continue; if (!by.has(k)) by.set(k, []); by.get(k).push(o); }
+  let n = 0;
+  for (const x of asked) {
+    const os = by.get(x);
+    map[x] = os && os.length ? labelsOrdEntry(os) : { x: Date.now() };
+    n++;
+  }
+  return n;
+}
+async function labelsOrdSave(env, date, add) {
+  if (!env.TOKEN_KV || !add || !Object.keys(add).length) return;
+  const cur = await labelsOrdMap(env, date); // merge with what another run saved meanwhile
+  for (const [k, v] of Object.entries(add)) { const c = cur[k]; if (!c || !Array.isArray(c.i) || Array.isArray(v.i)) cur[k] = v; }
+  await env.TOKEN_KV.put(LORD_KEY(date), JSON.stringify(cur), { expirationTtl: 60 * 86400 }).catch(() => {});
+}
+const labelsDayOrderIds = (day) => [...new Set((day.batches || []).flatMap((b) => (b.lines || []).map((l) => String(l?.orderId || "").trim())).filter(Boolean))];
+// Reads the day's orders Sellercloud hasn't given yet, until stopAt. Returns { map, read, left }.
+async function labelsOrdFill(env, day, date, stopAt) {
+  const map = await labelsOrdMap(env, date);
+  const need = labelsOrdNeed(labelsDayOrderIds(day), map);
+  const add = {};
+  let read = 0;
+  for (let i = 0; i < need.length && Date.now() < stopAt; i += 25) {
+    const part = need.slice(i, i + 25);
+    const data = await scGet(env, "/Orders", { pageNumber: 1, pageSize: 25, orderSourceOrderIDList: part });
+    labelsOrdPut(add, part, data?.Items || []);
+    read += part.length;
+  }
+  if (read) { Object.assign(map, add); await labelsOrdSave(env, date, add); }
+  return { map, read, left: need.length - read };
+}
+// Sets on every line: temuSku (Temu SKU ID), scSku (that order's Sellercloud SKU), skuBy ("order" | "title") and pend
+// ("" = ready; "unread" = order not read yet; "nosc" = Sellercloud doesn't have the order and the title is shared by
+// variants; "unclear" = the order has several products and this line's title matches none or more than one of them).
+// tSku keeps the title-learned SKU (labelsAddScSkus) for the check's comparison.
+function labelsApplyOrders(day, map, vars = {}) {
+  const st = { lines: 0, order: 0, title: 0, unread: 0, nosc: 0, unclear: 0 };
+  const seen = {};
+  for (const b of day.batches || []) for (const l of b.lines || []) {
+    if (!l || typeof l !== "object") continue;
+    st.lines++;
+    l.tSku = l.scSku || null;
+    const oid = String(l.orderId || "").trim();
+    const t = labelsTitle(l.sku), nt = lNormTitle(l.sku || l.productName);
+    const e = oid ? map[oid] : null;
+    let it = null, pend = "";
+    if (e && Array.isArray(e.i) && e.i.length) {
+      const distinct = new Map(e.i.map((x) => [x[0] + "|" + x[1], x]));
+      if (distinct.size === 1) it = e.i[0];
+      else {
+        const hit = [...distinct.values()].filter((x) => x[3] && nt && (x[3] === nt || x[3].startsWith(nt.slice(0, 70)) || nt.startsWith(x[3].slice(0, 70))));
+        if (hit.length === 1) it = hit[0]; else pend = "unclear";
+      }
+    } else if (e && Array.isArray(e.i)) pend = "unclear";
+    else if (e && e.x) pend = "nosc";
+    else pend = "unread";
+    if (it && (it[0] || lRealSku(it[1]))) {
+      l.temuSku = it[0] || ""; l.scSku = lRealSku(it[1]) ? it[1] : null; l.skuBy = "order"; l.pend = "";
+      st.order++;
+      if (it[0] && t) { const v = (seen[t] = seen[t] || {}); v[it[0]] = it[1]; }
+      continue;
+    }
+    if (it) pend = "unclear";
+    if (pend === "nosc") {
+      // Nov 26 (Shragy): an order Sellercloud doesn't have prints normally. Its product is the title's only known variant;
+      // a title known to have more than one variant can't be told apart, so it waits.
+      const v = { ...(vars[t] || {}), ...(seen[t] || {}) };
+      const ks = Object.keys(v);
+      if (ks.length <= 1) { l.temuSku = ks[0] || ""; l.scSku = ks.length && lRealSku(v[ks[0]]) ? v[ks[0]] : l.tSku; l.skuBy = "title"; l.pend = ""; st.title++; continue; }
+    }
+    l.temuSku = ""; l.scSku = null; l.skuBy = ""; l.pend = pend; st[pend]++;
+  }
+  return { st, seen };
+}
+async function labelsVars(env) { try { return (env.TOKEN_KV && (await env.TOKEN_KV.get(LVAR_KEY, "json"))) || {}; } catch { return {}; } }
+async function labelsVarsSave(env, vars, seen) {
+  let changed = false;
+  for (const [t, v] of Object.entries(seen || {})) for (const [k, s] of Object.entries(v)) { vars[t] = vars[t] || {}; if (vars[t][k] !== s) { vars[t][k] = s; changed = true; } }
+  if (changed && env.TOKEN_KV) await env.TOKEN_KV.put(LVAR_KEY, JSON.stringify(vars)).catch(() => {});
+}
+// The day load, Check and the read-only apis: title SKUs, then each line's own order (reading up to budgetMs).
+async function labelsResolveDay(env, day, date, budgetMs = 0) {
+  try { await labelsAddScSkus(env, day, date); } catch {}
+  let map, read = 0, left = 0;
+  if (budgetMs > 0) { const r = await labelsOrdFill(env, day, date, Date.now() + budgetMs); map = r.map; read = r.read; left = r.left; }
+  else map = await labelsOrdMap(env, date);
+  const vars = await labelsVars(env);
+  const { st, seen } = labelsApplyOrders(day, map, vars);
+  await labelsVarsSave(env, vars, seen).catch(() => {});
+  return { ...st, read, left };
+}
+// The 2-minute timer: reads the orders of label days from today on (Eastern time), so labels are ready before printing.
+async function labelsOrdTick(env) {
+  if (!env.TOKEN_KV) return;
+  const stopAt = Date.now() + 30_000;
+  for (let d = 0; d <= 3 && Date.now() < stopAt; d++) {
+    const date = new Date(Date.now() + d * 86400_000).toLocaleDateString("en-CA", { timeZone: "America/New_York" });
+    const day = await labelsCall(env, "/day", { date }).catch(() => null);
+    if (!day || !(day.batches || []).length) continue;
+    const r = await labelsOrdFill(env, day, date, stopAt);
+    if (r.read) console.log(`labels orders ${date}: read ${r.read}, left ${r.left}`);
+  }
+}
 // A product's photo link: the catalog image (as the Hub's product search shows it), else Sellercloud's product images;
 // the channel SKU first, then the same SKU without the platform name. Kept 7 days in KV (none: 1 hour).
 // A Sellercloud image URL that is a real photo (Sellercloud shows NoImageAvailable.gif for products with none).
@@ -5594,7 +5729,9 @@ function labelsSlimDay(day) {
     if (!Array.isArray(b.lines)) continue;
     b.lines = b.lines.map((l) => {
       if (!l || typeof l !== "object") return l;
-      const { service, ...rest } = l;
+      const { service, tSku, skuBy, ...rest } = l;
+      if (!rest.pend) delete rest.pend;
+      if (!rest.temuSku) delete rest.temuSku;
       if (rest.scSku && rest.productName) rest.sku = "";
       return rest;
     });
@@ -5697,8 +5834,9 @@ async function scanRoute(request, env, path, url) {
       const date = (url.searchParams.get("date") || "").trim();
       if (!isDay(date)) return json({ error: "Add ?date=YYYY-MM-DD." }, 400);
       const day = await labelsCall(env, "/day", { date });
-      // Each line gets scSku, the Sellercloud SKU of its product (uploads carry the product title as sku).
-      try { await labelsAddScSkus(env, day, date); } catch (e) { day.scSkuError = String(e?.message || e).slice(0, 200); }
+      // Each line gets scSku, the Sellercloud SKU of its product (uploads carry the product title as sku). Dec 9: from the
+      // line's own Temu order (temuSku, pend), reading up to 6 s of orders not read yet.
+      try { day.resolve = await labelsResolveDay(env, day, date, 6000); } catch (e) { day.scSkuError = String(e?.message || e).slice(0, 200); }
       // Labels check results (Check button), by "batchId|pkg".
       day.checks = labelsSlimChecks(await labelsChecks(env, date));
       labelsSlimDay(day);
@@ -6928,13 +7066,22 @@ async function labelsCheckRun(env, date, opts = {}) {
   if (opts.title) todo = todo.filter((p) => !p.lines.some((l) => labelsTitle(l.sku) !== labelsTitle(p.lines[0]?.sku)) && String(p.lines[0]?.productName || p.lines[0]?.sku || "").toLowerCase().includes(opts.title.toLowerCase()));
   const ids = [...new Set(todo.flatMap((p) => p.lines.map((l) => String(l.orderId || "").trim())).filter(Boolean))];
   const sc = new Map(); const asked = new Set(); let partial = false;
+  const ordAdd = {};
   for (let i = 0; i < ids.length; i += 25) {
     if (Date.now() > deadline - 5000) { partial = true; break; }
     const part = ids.slice(i, i + 25);
     const data = await scGet(env, "/Orders", { pageNumber: 1, pageSize: 25, orderSourceOrderIDList: part });
     for (const o of data.Items || []) sc.set(String(o.OrderSourceOrderID || "").trim(), o);
     for (const x of part) asked.add(x);
+    labelsOrdPut(ordAdd, part, data.Items || []);
   }
+  // Dec 9: the orders just read also give each line its own product (Temu SKU ID and Sellercloud SKU).
+  try {
+    await labelsOrdSave(env, date, ordAdd);
+    const vars = await labelsVars(env);
+    const { seen } = labelsApplyOrders(day, { ...(await labelsOrdMap(env, date)), ...ordAdd }, vars);
+    await labelsVarsSave(env, vars, seen);
+  } catch {}
   const itemsOf = (o) => labelsOrderItems(o);
   // Names Sellercloud gives each SKU (kept across checks, so a short product line can still be compared).
   let names = {};
@@ -7017,8 +7164,11 @@ async function labelsCheckRun(env, date, opts = {}) {
           // Nov 27 (Shragy): the label must also sit under the right packing slip. A label carries only the listing
           // title, and Temu variants (1 vs 2 bars, 3 vs 6 pack, 16 vs 32 oz) share one title, so the line (and its slip)
           // is the SKU learned for that title. When Sellercloud's SKU is a different one, the label is on the wrong line.
-          const rowSku = r.labelSku && r.labelSku !== "UNKNOWN" ? r.labelSku : "";
-          let ok = rowSku ? rowSku === it.sku : lSame(title, it.name);
+          // Dec 9: a line that took its product from this very order (skuBy "order") is on that product's line by
+          // construction, so only its qty is judged below; the title-learned SKU is no longer its line.
+          const byOrder = p.lines.every((l) => l.skuBy === "order");
+          const rowSku = !byOrder && r.labelSku && r.labelSku !== "UNKNOWN" ? r.labelSku : "";
+          let ok = byOrder || (rowSku ? rowSku === it.sku : lSame(title, it.name));
           if (rowSku && !ok) {
             r.reasons.push(`wrong line: this line is ${rowSku} but Sellercloud has ${it.sku} for this order`);
             if (!r.kind) r.kind = "wrong";
@@ -7400,6 +7550,54 @@ async function autoshipRoute(env, url) {
       sumLabels: ps.reduce((a, p) => a + p.labels, 0), sumSpend: Math.round(ps.reduce((a, p) => a + p.spend, 0) * 100) / 100,
       rows: ps.slice(0, top).map((p) => [p.sku, p.units, p.labels, p.spend, String(p.productName).slice(0, 60)]),
       tail: ps.slice(top).map((p) => [p.sku, p.units, String(p.productName).slice(0, 50)]) });
+  }
+  if (api === "resolve") {
+    // Read only in Sellercloud (Dec 9): how many of the day's label lines have their exact product from their own order,
+    // reading up to &ms= (default 20000) of orders not read yet. &q= lists matching packages with their Temu SKU IDs.
+    const date = (url.searchParams.get("date") || "").trim();
+    if (!isDay(date)) return Response.json({ error: "add &date=YYYY-MM-DD" }, { status: 400 });
+    const day = await labelsCall(env, "/day", { date });
+    const st = await labelsResolveDay(env, day, date, Math.min(22000, Number(url.searchParams.get("ms") || 20000)));
+    const q = (url.searchParams.get("q") || "").trim().toLowerCase();
+    const printed = new Set((day.printed || []).map((x) => x.batchId + "|" + x.pkg));
+    const rows = [], pend = [];
+    for (const b of day.batches || []) for (const [k, ls] of labelsPackages(b)) {
+      const id = b.batchId + "|" + k;
+      if (ls.some((l) => l.pend)) pend.push([id, ls[0]?.orderId || "", ls.map((l) => l.pend).filter(Boolean)[0], String(ls[0]?.productName || ls[0]?.sku || "").slice(0, 50)]);
+      if (q && ls.some((l) => String(l.productName + " " + l.sku + " " + l.scSku).toLowerCase().includes(q)))
+        rows.push([id, ls[0]?.page ?? null, ls[0]?.orderId || "", ls.map((l) => [l.temuSku || "", l.scSku || "", l.qty, l.skuBy || l.pend]), printed.has(id)]);
+    }
+    return Response.json({ date, ...st, pendPkgs: pend.length, pend: pend.slice(0, 60), n: rows.length, rows: rows.slice(0, 300) });
+  }
+  if (api === "variantmix") {
+    // Read only (Dec 9): label files where packages of one listing title (and one label qty) were in one print group
+    // although their orders hold different products (Temu SKU IDs), as the Hub grouped them before Dec 9. Per date:
+    // each such group with its products, labels and how many were printed. Reads orders not read yet (up to &ms=).
+    const date = (url.searchParams.get("date") || "").trim();
+    if (!isDay(date)) return Response.json({ error: "add &date=YYYY-MM-DD" }, { status: 400 });
+    const day = await labelsCall(env, "/day", { date });
+    const st = await labelsResolveDay(env, day, date, Math.min(22000, Number(url.searchParams.get("ms") || 20000)));
+    const checks = await labelsChecks(env, date);
+    const printed = new Map((day.printed || []).map((x) => [x.batchId + "|" + x.pkg, x.at]));
+    const groups = new Map();
+    for (const b of day.batches || []) for (const [k, ls] of labelsPackages(b)) {
+      const id = b.batchId + "|" + k, c = checks[id];
+      if (c && (c.aside || c.fixed)) continue; // printed from Needs fixing or its own fixed line, not the title's row
+      const titles = new Set(ls.map((l) => labelsTitle(l.sku)));
+      if (titles.size !== 1) continue; // mixed package (several titles): printed with its slip
+      const qty = ls.reduce((a, l) => a + (Number(l.qty) || 0), 0);
+      const gk = [...titles][0] + "|" + qty;
+      const g = groups.get(gk) || { title: String(ls[0]?.productName || ls[0]?.sku || "").slice(0, 80), qty, batches: new Set(), by: new Map() };
+      g.batches.add(b.carrier || b.batchId);
+      const key = ls.some((l) => l.pend) ? "?" + (ls.find((l) => l.pend).pend) : [...new Set(ls.map((l) => (l.temuSku || "") + " " + (l.scSku || "")))].join(" + ");
+      const v = g.by.get(key) || { labels: 0, printed: 0, firstPrinted: null, pos: [] };
+      v.labels++; if (printed.has(id)) { v.printed++; const at = printed.get(id); if (!v.firstPrinted || at < v.firstPrinted) v.firstPrinted = at; }
+      if (v.pos.length < 4) v.pos.push(ls[0]?.orderId || "");
+      g.by.set(key, v); groups.set(gk, g);
+    }
+    const mixed = [...groups.values()].filter((g) => [...g.by.keys()].filter((x) => !x.startsWith("?")).length > 1)
+      .map((g) => ({ title: g.title, qty: g.qty, files: [...g.batches], products: [...g.by].map(([k, v]) => ({ product: k, ...v })) }));
+    return Response.json({ date, resolve: st, groups: groups.size, mixedGroups: mixed.length, mixed });
   }
   if (api === "pkgs") {
     // Read only: the day's packages (built as the Hub builds them) whose line names, SKUs or check items have &q=,
@@ -7957,6 +8155,8 @@ export default {
     ctx.waitUntil(temuBacklogTick(env).catch((e) => console.log("temu backlog failed: " + e.message)));
     // Labels auto mark shipped (Nov 25): ships orders whose labels were printed, only while switched on.
     ctx.waitUntil(autoshipTick(env).catch((e) => console.log("labels autoship failed: " + e.message)));
+    // Labels (Dec 9): reads label orders from Sellercloud ahead of printing, so each label has its exact product (read only).
+    ctx.waitUntil(labelsOrdTick(env).catch((e) => console.log("labels orders failed: " + e.message)));
     // Background kit runs: a nudge so the queue's alarm is never lost.
     if (env.JOBS) ctx.waitUntil(jobCall(env, "/kick", {}).catch(() => {}));
   },
