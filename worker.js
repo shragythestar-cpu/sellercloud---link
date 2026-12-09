@@ -7576,7 +7576,7 @@ async function autoshipRoute(env, url) {
     const date = (url.searchParams.get("date") || "").trim();
     if (!isDay(date)) return Response.json({ error: "add &date=YYYY-MM-DD" }, { status: 400 });
     const day = await labelsCall(env, "/day", { date });
-    const st = await labelsResolveDay(env, day, date, Math.min(22000, Number(url.searchParams.get("ms") || 20000)));
+    const st = await labelsResolveDay(env, day, date, Math.min(22000, Number(url.searchParams.get("ms") || 0)));
     const checks = await labelsChecks(env, date);
     const printed = new Map((day.printed || []).map((x) => [x.batchId + "|" + x.pkg, x.at]));
     const groups = new Map();
@@ -7589,7 +7589,9 @@ async function autoshipRoute(env, url) {
       const gk = [...titles][0] + "|" + qty;
       const g = groups.get(gk) || { title: String(ls[0]?.productName || ls[0]?.sku || "").slice(0, 80), qty, batches: new Set(), by: new Map() };
       g.batches.add(b.carrier || b.batchId);
-      const key = ls.some((l) => l.pend) ? "?" + (ls.find((l) => l.pend).pend) : [...new Set(ls.map((l) => (l.temuSku || "") + " " + (l.scSku || "")))].join(" + ");
+      // The product: each line's own order, else the order's one product as Check read it, else unknown (?why).
+      const ci = c && Array.isArray(c.items) && c.items.length === 1 ? c.items[0].sku : "";
+      const key = !ls.some((l) => l.pend) ? [...new Set(ls.map((l) => l.scSku || "temu " + l.temuSku))].join(" + ") : ci ? ci : "?" + ls.find((l) => l.pend).pend;
       const v = g.by.get(key) || { labels: 0, printed: 0, firstPrinted: null, pos: [] };
       v.labels++; if (printed.has(id)) { v.printed++; const at = printed.get(id); if (!v.firstPrinted || at < v.firstPrinted) v.firstPrinted = at; }
       if (v.pos.length < 4) v.pos.push(ls[0]?.orderId || "");
