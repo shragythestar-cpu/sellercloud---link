@@ -5595,7 +5595,9 @@ async function labelsOrdFill(env, day, date, stopAt, openOnly = false) {
   let read = 0;
   for (let i = 0; i < need.length && Date.now() < stopAt; i += 25) {
     const part = need.slice(i, i + 25);
-    const data = await scGet(env, "/Orders", { pageNumber: 1, pageSize: 25, orderSourceOrderIDList: part });
+    let data;
+    try { data = await scGet(env, "/Orders", { pageNumber: 1, pageSize: 25, orderSourceOrderIDList: part }); }
+    catch (e) { console.log("labels orders read stopped: " + String(e?.message || e).slice(0, 200)); break; } // keep what was read
     labelsOrdPut(add, part, data?.Items || []);
     read += part.length;
   }
@@ -5643,16 +5645,10 @@ function labelsApplyOrders(day, map, vars = {}) {
     }
     l.temuSku = ""; l.scSku = null; l.skuBy = ""; l.pend = pend; st[pend]++;
   }
-  // Lines that wait: a title known to come in more than one product (or a line tied to no one product) is flagged
-  // "wait", so the Hub shows it on its own clearly named row instead of with a product. An order not read yet of a
-  // title known in one product only keeps that product's row (as before) until the timer reads it, minutes later.
-  for (const b of day.batches || []) for (const l of b.lines || []) {
-    if (!l || typeof l !== "object" || !l.pend) continue;
-    const t = labelsTitle(l.sku);
-    const known = Object.keys({ ...(vars[t] || {}), ...(seen[t] || {}) }).length;
-    if (l.pend !== "unread" || known > 1) l.wait = 1;
-    else l.scSku = l.tSku;
-  }
+  // Every line that waits (order not read yet, or not tied to one product) is flagged "wait", so the Hub shows it on its
+  // own clearly named row per title, never with a product: a title can hide a size nobody has seen yet. The timer reads
+  // the orders minutes after an upload, and Check reads a row's orders at once.
+  for (const b of day.batches || []) for (const l of b.lines || []) if (l && typeof l === "object" && l.pend) l.wait = 1;
   return { st, seen };
 }
 async function labelsVars(env) { try { return (env.TOKEN_KV && (await env.TOKEN_KV.get(LVAR_KEY, "json"))) || {}; } catch { return {}; } }
