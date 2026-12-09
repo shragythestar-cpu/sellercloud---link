@@ -5577,11 +5577,20 @@ async function labelsOrdSave(env, date, add) {
   for (const [k, v] of Object.entries(add)) { const c = cur[k]; if (!c || !Array.isArray(c.i) || Array.isArray(v.i)) cur[k] = v; }
   await env.TOKEN_KV.put(LORD_KEY(date), JSON.stringify(cur), { expirationTtl: 60 * 86400 }).catch(() => {});
 }
-const labelsDayOrderIds = (day) => [...new Set((day.batches || []).flatMap((b) => (b.lines || []).map((l) => String(l?.orderId || "").trim())).filter(Boolean))];
-// Reads the day's orders Sellercloud hasn't given yet, until stopAt. Returns { map, read, left }.
-async function labelsOrdFill(env, day, date, stopAt) {
+// The day's order ids, those in packages not printed yet first (they are the ones still to print).
+function labelsDayOrderIds(day, openOnly = false) {
+  const printed = new Set((day.printed || []).map((x) => x.batchId + "|" + x.pkg));
+  const open = [], done = [];
+  for (const b of day.batches || []) for (const [k, ls] of labelsPackages(b)) {
+    const to = printed.has(b.batchId + "|" + k) ? done : open;
+    for (const l of ls) { const o = String(l?.orderId || "").trim(); if (o) to.push(o); }
+  }
+  return [...new Set(openOnly ? open : [...open, ...done])];
+}
+// Reads the day's orders Sellercloud hasn't given yet (unprinted labels first), until stopAt. Returns { map, read, left }.
+async function labelsOrdFill(env, day, date, stopAt, openOnly = false) {
   const map = await labelsOrdMap(env, date);
-  const need = labelsOrdNeed(labelsDayOrderIds(day), map);
+  const need = labelsOrdNeed(labelsDayOrderIds(day, openOnly), map);
   const add = {};
   let read = 0;
   for (let i = 0; i < need.length && Date.now() < stopAt; i += 25) {
@@ -5657,12 +5666,17 @@ async function labelsResolveDay(env, day, date, budgetMs = 0) {
 async function labelsOrdTick(env) {
   if (!env.TOKEN_KV) return;
   const stopAt = Date.now() + 30_000;
+  const days = [];
   for (let d = 0; d <= 3 && Date.now() < stopAt; d++) {
     const date = new Date(Date.now() + d * 86400_000).toLocaleDateString("en-CA", { timeZone: "America/New_York" });
     const day = await labelsCall(env, "/day", { date }).catch(() => null);
-    if (!day || !(day.batches || []).length) continue;
-    const r = await labelsOrdFill(env, day, date, stopAt);
-    if (r.read) console.log(`labels orders ${date}: read ${r.read}, left ${r.left}`);
+    if (day && (day.batches || []).length) days.push([date, day]);
+  }
+  // Labels still to print on every day first, then the printed ones (for the records).
+  for (const openOnly of [true, false]) for (const [date, day] of days) {
+    if (Date.now() >= stopAt) return;
+    const r = await labelsOrdFill(env, day, date, stopAt, openOnly);
+    if (r.read) console.log(`labels orders ${date}${openOnly ? " (to print)" : ""}: read ${r.read}, left ${r.left}`);
   }
 }
 // A product's photo link: the catalog image (as the Hub's product search shows it), else Sellercloud's product images;
