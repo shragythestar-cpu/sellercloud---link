@@ -7604,6 +7604,50 @@ async function autoshipRoute(env, url) {
     }
     return Response.json({ date, ...st, pendPkgs: pend.length, pend: pend.slice(0, 60), n: rows.length, rows: rows.slice(0, 300) });
   }
+  if (api === "hubgroups") {
+    // Read only (Dec 9): the day exactly as the Hub gets it (/labels/day: orders, checks, slim), grouped exactly as the
+    // Hub's Today's products rows (product key) and print groups (qty) do. Reports any print group whose labels are of
+    // more than one Temu SKU ID, and the rows that wait for their exact product. Reads orders up to &ms= (default 0).
+    const date = (url.searchParams.get("date") || "").trim();
+    if (!isDay(date)) return Response.json({ error: "add &date=YYYY-MM-DD" }, { status: 400 });
+    const day = await labelsCall(env, "/day", { date });
+    const st = await labelsResolveDay(env, day, date, Math.min(22000, Number(url.searchParams.get("ms") || 0)));
+    const checks = labelsSlimChecks(await labelsChecks(env, date));
+    labelsSlimDay(day);
+    const printed = new Set((day.printed || []).map((x) => x.batchId + "|" + x.pkg));
+    const rows = new Map();
+    let pkgs = 0, mixedPkgs = 0, asidePkgs = 0;
+    for (const b of day.batches || []) for (const [k, ls] of labelsPackages(b)) {
+      pkgs++;
+      const id = b.batchId + "|" + k, c = checks[id];
+      const fixed = c && c.fixed === true && c.good === false, aside = !fixed && c && c.aside === true && c.good === false;
+      const one = fixed && c.kind === "wrong" && (c.items || []).length === 1 ? c.items[0] : null;
+      const keys = new Set(ls.map((l) => labelsSkuKey(l.scSku || l.sku)));
+      const mixed = one ? false : (fixed && c.kind === "mixed") || keys.size > 1;
+      if (mixed) { mixedPkgs++; continue; }
+      if (aside) { asidePkgs++; continue; }
+      const sku = one ? one.sku : (ls[0].scSku || ls[0].sku);
+      const qty = one ? one.qty : ls.reduce((a, l) => a + (Number(l.qty) || 0), 0);
+      const rk = labelsSkuKey(sku);
+      const r = rows.get(rk) || { sku, name: String(ls[0].productName || "").slice(0, 90), groups: new Map() };
+      const g = r.groups.get(qty) || { labels: 0, printed: 0, temu: new Set(), pend: 0, pos: [] };
+      g.labels++; if (printed.has(id)) g.printed++;
+      for (const l of ls) { if (l.temuSku) g.temu.add(l.temuSku); if (l.pend) g.pend++; }
+      if (g.pos.length < 2) g.pos.push(ls[0].orderId || "");
+      r.groups.set(qty, g); rows.set(rk, r);
+    }
+    const all = [];
+    for (const r of rows.values()) for (const [qty, g] of r.groups) all.push({ sku: r.sku, name: r.name, qty, labels: g.labels, printed: g.printed, temuSkus: [...g.temu], pend: g.pend, pos: g.pos });
+    const multi = all.filter((g) => g.temuSkus.length > 1);
+    const wait = all.filter((g) => /^WAIT /.test(g.sku));
+    const notLinked = all.filter((g) => /^TEMU ID /.test(g.sku));
+    const noTemu = all.filter((g) => !g.temuSkus.length && !/^WAIT /.test(g.sku));
+    return Response.json({ date, resolve: st, pkgs, mixedPkgs, asidePkgs, rows: rows.size, groups: all.length,
+      groupsWithMoreThanOneTemuSku: multi.length, multi: multi.slice(0, 40), waitRows: wait.map((g) => ({ name: g.name, qty: g.qty, labels: g.labels, pend: g.pend, pos: g.pos })),
+      notLinkedRows: notLinked.map((g) => ({ sku: g.sku, qty: g.qty, labels: g.labels })), noTemuSkuGroups: noTemu.length,
+      noTemuSample: noTemu.slice(0, 15).map((g) => ({ sku: g.sku, qty: g.qty, labels: g.labels, pend: g.pend })),
+      sample: all.filter((g) => /butterbeer/i.test(g.name) || /butterbeer/i.test(g.sku)) });
+  }
   if (api === "variantmix") {
     // Read only (Dec 9): label files where packages of one listing title (and one label qty) were in one print group
     // although their orders hold different products (Temu SKU IDs), as the Hub grouped them before Dec 9. Per date:
