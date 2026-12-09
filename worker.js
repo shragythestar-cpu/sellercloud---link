@@ -5643,6 +5643,16 @@ function labelsApplyOrders(day, map, vars = {}) {
     }
     l.temuSku = ""; l.scSku = null; l.skuBy = ""; l.pend = pend; st[pend]++;
   }
+  // Lines that wait: a title known to come in more than one product (or a line tied to no one product) is flagged
+  // "wait", so the Hub shows it on its own clearly named row instead of with a product. An order not read yet of a
+  // title known in one product only keeps that product's row (as before) until the timer reads it, minutes later.
+  for (const b of day.batches || []) for (const l of b.lines || []) {
+    if (!l || typeof l !== "object" || !l.pend) continue;
+    const t = labelsTitle(l.sku);
+    const known = Object.keys({ ...(vars[t] || {}), ...(seen[t] || {}) }).length;
+    if (l.pend !== "unread" || known > 1) l.wait = 1;
+    else l.scSku = l.tSku;
+  }
   return { st, seen };
 }
 async function labelsVars(env) { try { return (env.TOKEN_KV && (await env.TOKEN_KV.get(LVAR_KEY, "json"))) || {}; } catch { return {}; } }
@@ -5743,9 +5753,16 @@ function labelsSlimDay(day) {
     if (!Array.isArray(b.lines)) continue;
     b.lines = b.lines.map((l) => {
       if (!l || typeof l !== "object") return l;
-      const { service, tSku, skuBy, ...rest } = l;
+      const { service, tSku, skuBy, wait, ...rest } = l;
       if (!rest.pend) delete rest.pend;
       if (!rest.temuSku) delete rest.temuSku;
+      // Dec 9: a label that can't be tied to one product yet gets its own row per title, named so nobody prints it
+      // with a product; Check reads its order and it moves to its exact product's row.
+      if (wait) {
+        const name = rest.productName || rest.sku || "";
+        rest.scSku = "WAIT " + lNormTitle(name).slice(0, 60);
+        rest.productName = "Waiting for its exact size, press Check first: " + name;
+      }
       if (rest.scSku && rest.productName) rest.sku = "";
       return rest;
     });
