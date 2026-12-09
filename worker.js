@@ -2131,12 +2131,13 @@ const whText = (list) => list.map((w) => `${w.name || "warehouse " + w.id}: phys
 // Runs right before a final's FIRST recipe is sent. null = the final is at 0, go ahead; otherwise a reply to return.
 // Swap (Dec 9, Shragy approved emptying: "yes when you empty it it comes back on its own later"): Sellercloud named
 // FBA Interim Warehouse (3177) when refusing a new part, so a swap also takes FBA Interim to 0. Never put back.
+// Dec 9, Shragy ("Empty FBA Interim too"): a final's first recipe also takes FBA Interim to 0, same as FBA and WFS.
 const INTERIM_IDS = new Set(["3177"]);
 const isSwapZeroWh = (env, w) => isMarketWh(env, w) || INTERIM_IDS.has(String(w.id)) || String(w.name || "").trim().toLowerCase() === "fba interim warehouse";
 async function emptyFinalForKit(env, kit, body, state, reply, plan, tag, swap = false) {
   const zk = swap ? "swapzero" : "finalzero";
   const why = swap ? "before its recipe is swapped" : "before it can get its recipe";
-  const isZeroWh = swap ? (w) => isSwapZeroWh(env, w) : (w) => isMarketWh(env, w);
+  const isZeroWh = (w) => isSwapZeroWh(env, w);
   // Sellercloud's check is on stock above 0 ("has inventory available qty"); a reserved unit can leave available at -1
   // once physical is 0, and that's fine.
   const rows = (await warehouseTotals(env, kit)).filter((w) => w.physical > 0 || w.available > 0);
@@ -2148,7 +2149,7 @@ async function emptyFinalForKit(env, kit, body, state, reply, plan, tag, swap = 
   const market = rows.filter((w) => isZeroWh(w));
   const rec = await recGet(zk, kit, body);
   if (other.length)
-    return reply({ saved: false, error: `${kit}${swap ? "" : " isn't a kit yet and"} has stock in ${whText(other)}. Sellercloud needs it at 0 ${why}. I only empty FBA${swap ? ", FBA Interim" : ""} and WFS (they refill on their own), so move this stock first, then press Run again. Nothing was broken down or assembled.`, plan });
+    return reply({ saved: false, error: `${kit}${swap ? "" : " isn't a kit yet and"} has stock in ${whText(other)}. Sellercloud needs it at 0 ${why}. I only empty FBA, FBA Interim and WFS (they refill on their own), so move this stock first, then press Run again. Nothing was broken down or assembled.`, plan });
   if (!market.length) { if (rec) await recDel(zk, kit, state); return null; }
   if (rec) {
     if (Date.now() - (rec.at || 0) < ZERO_WAIT_MS)
