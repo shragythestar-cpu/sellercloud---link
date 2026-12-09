@@ -1800,8 +1800,12 @@ function bridgeMatch(base, cand) {
 const runPer = (q) => { const n = Number(q?.runPerKit); return Number.isInteger(n) && n > 0 ? n : null; };
 // The final kit step: ready when Sellercloud's recipe already shows this run's qty per kit, "to change" when the
 // final is already a kit of that part at another qty (the recipe is changed before the assembly), "to set" when it
-// has no kit yet, "different" when it's a kit of something else.
-function finalKitStep(cur, partSku, perKit, size, unit) {
+// has no kit yet, "different" when it's a kit of something else. Dec 9 (Shragy: "it shpould do it when clicking
+// assamble"): with swap on, a final that is a kit of something else is "to swap": on Assemble its FBA / WFS / FBA
+// Interim stock is taken to 0 (they refill on their own), its recipe is replaced through the Kits import (overwrite),
+// any old part left over is dropped through the Kit tab, and it is read back before anything is assembled.
+const swapText = (list) => list.map((c) => `${c.perKit} ${c.sku}`).join(" + ");
+function finalKitStep(cur, partSku, perKit, size, unit, swap = false) {
   const onPart = cur.length === 1 && cur[0].sku.toLowerCase() === String(partSku).toLowerCase();
   const want = perKit != null ? { sku: partSku, perKit } : null;
   const u = unit === "lb" ? " lb" : "";
@@ -1810,6 +1814,9 @@ function finalKitStep(cur, partSku, perKit, size, unit) {
   if (onPart && want)
     return { step: "final kit", state: "to change", current: cur, want, size, recipeFrom: cur[0].perKit, recipeTo: perKit,
       summary: `Set kit recipe ${cur[0].perKit} → ${perKit}${u} of ${partSku} per kit.` };
+  if (swap && cur.length && want)
+    return { step: "final kit", state: "to swap", current: cur, want, size, recipeFrom: cur.map((c) => ({ sku: c.sku, perKit: c.perKit })), recipeTo: [want],
+      summary: `Swap kit recipe ${swapText(cur)} → ${perKit}${u} ${partSku} per kit.` };
   return { step: "final kit", state: cur.length ? "different" : "to set", current: cur, want, size,
     summary: !cur.length && want ? `Set the kit recipe to ${perKit}${u} of ${partSku} per kit.` : null };
 }
@@ -1855,8 +1862,6 @@ async function productionPlan(env, q) {
   if (isAsIs(q)) {
     if (noSourceInBin) problems.push(`Bin ${fromBin} has no ${sourceSku}.`);
     const cur = final.components;
-    if (cur.length && !(cur.length === 1 && cur[0].sku.toLowerCase() === sourceSku.toLowerCase()))
-      problems.push(`${finalSku} is already a kit of ${cur.map((c) => `${c.sku} × ${c.perKit}`).join(", ")}, not of ${sourceSku}.`);
     const per = asIsPer(q) ?? 1;
     if (asIsPer(q) == null) problems.push("Pieces per kit must be a whole number, 1 or more.");
     const fit = binQty > 0 ? Math.floor(binQty / per) : null;
@@ -1866,7 +1871,7 @@ async function productionPlan(env, q) {
     if (fit === 0) problems.push(`Bin ${fromBin} has ${binQty} of ${sourceSku}, not enough for one kit of ${per}.`);
     const groups = kits ? [{ kits, perKit: per }] : null;
     const left = kits != null ? binQty - kits * per : null;
-    steps.push(finalKitStep(cur, sourceSku, per, per, "piece"));
+    steps.push(finalKitStep(cur, sourceSku, per, per, "piece", true));
     steps.push({ step: "assemble", qty: kits ?? produced, uses: kits != null ? kits * per : null, from: sourceSku, perKitRecipe: per, perKitSize: per, perKitActual: per, groups,
       leftover: left, leftoverStays: true,
       summary: kits != null ? `${kits} kits × ${per} ${sourceSku} each (as is), from bin ${fromBin}` + (left ? `; ${left} ${sourceSku} stay in the bin.` : ".") : null });
@@ -1984,7 +1989,7 @@ async function productionPlan(env, q) {
   const fc = final.components;
   const finalOnBridge = !!bridge && fc.length === 1 && fc[0].sku.toLowerCase() === bridge.sku.toLowerCase();
   const v = finalSize && finalSize.whole ? finalSize.units : finalOnBridge && !finalSize ? fc[0].perKit : null;
-  if (fc.length && !finalOnBridge) problems.push(`${finalSku} is already a kit of ${fc.map((c) => `${c.sku} × ${c.perKit}`).join(", ")}, not of the 0.1 product.`);
+  if (fc.length && !finalOnBridge && !bridge) problems.push(`${finalSku} is already a kit of ${fc.map((c) => `${c.sku} × ${c.perKit}`).join(", ")}, not of the 0.1 product.`);
   if (v == null) {
     flags.needFinalSize = true;
     problems.push(finalSize && !finalSize.whole
@@ -2012,7 +2017,7 @@ async function productionPlan(env, q) {
   // fro me to see the trie numbers"). Set before the assembly; skipped when Sellercloud already shows that number.
   // Once a run has started, its saved per-kit number counts (the bin changes after the break-down and assembly).
   const kitPer = runPer(q) ?? per ?? v;
-  if (bridge) steps.push(finalKitStep(fc, bridge.sku, kitPer, v, "0.1"));
+  if (bridge) steps.push(finalKitStep(fc, bridge.sku, kitPer, v, "0.1", true));
   else steps.push({ step: "final kit", state: "to set", current: fc, want: null, size: finalSize });
   // Shragy, Nov 19 ("yes i want that to happen"): the few 0.1 units left after the assembly are removed from the
   // From bin with one adjustment that names the run, once the assembly is confirmed.
@@ -2124,7 +2129,14 @@ async function scPut(env, path, body) {
 }
 const whText = (list) => list.map((w) => `${w.name || "warehouse " + w.id}: physical ${w.physical}, available ${w.available}`).join("; ");
 // Runs right before a final's FIRST recipe is sent. null = the final is at 0, go ahead; otherwise a reply to return.
-async function emptyFinalForKit(env, kit, body, state, reply, plan, tag) {
+// Swap (Dec 9, Shragy approved emptying: "yes when you empty it it comes back on its own later"): Sellercloud named
+// FBA Interim Warehouse (3177) when refusing a new part, so a swap also takes FBA Interim to 0. Never put back.
+const INTERIM_IDS = new Set(["3177"]);
+const isSwapZeroWh = (env, w) => isMarketWh(env, w) || INTERIM_IDS.has(String(w.id)) || String(w.name || "").trim().toLowerCase() === "fba interim warehouse";
+async function emptyFinalForKit(env, kit, body, state, reply, plan, tag, swap = false) {
+  const zk = swap ? "swapzero" : "finalzero";
+  const why = swap ? "before its recipe is swapped" : "before it can get its recipe";
+  const isZeroWh = swap ? (w) => isSwapZeroWh(env, w) : (w) => isMarketWh(env, w);
   // Sellercloud's check is on stock above 0 ("has inventory available qty"); a reserved unit can leave available at -1
   // once physical is 0, and that's fine.
   const rows = (await warehouseTotals(env, kit)).filter((w) => w.physical > 0 || w.available > 0);
@@ -2132,17 +2144,17 @@ async function emptyFinalForKit(env, kit, body, state, reply, plan, tag) {
     const info = await warehouseInfo(env, rows.map((w) => w.id)).catch(() => ({}));
     for (const w of rows) if (!w.name) w.name = info[w.id]?.name || null;
   }
-  const other = rows.filter((w) => !isMarketWh(env, w));
-  const market = rows.filter((w) => isMarketWh(env, w));
-  const rec = await recGet("finalzero", kit, body);
+  const other = rows.filter((w) => !isZeroWh(w));
+  const market = rows.filter((w) => isZeroWh(w));
+  const rec = await recGet(zk, kit, body);
   if (other.length)
-    return reply({ saved: false, error: `${kit} isn't a kit yet and has stock in ${whText(other)}. Sellercloud needs it at 0 before it can get its recipe. I only empty FBA and WFS (they refill on their own), so move this stock first, then press Run again. Nothing was broken down or assembled.`, plan });
-  if (!market.length) { if (rec) await recDel("finalzero", kit, state); return null; }
+    return reply({ saved: false, error: `${kit}${swap ? "" : " isn't a kit yet and"} has stock in ${whText(other)}. Sellercloud needs it at 0 ${why}. I only empty FBA${swap ? ", FBA Interim" : ""} and WFS (they refill on their own), so move this stock first, then press Run again. Nothing was broken down or assembled.`, plan });
+  if (!market.length) { if (rec) await recDel(zk, kit, state); return null; }
   if (rec) {
     if (Date.now() - (rec.at || 0) < ZERO_WAIT_MS)
       return reply({ saved: false, continue: true, message: `Emptied ${kit} in ${rec.warehouses.map((w) => w.name).join(", ")}. Waiting for Sellercloud to show it at 0.`, plan });
-    await recDel("finalzero", kit, state);
-    return reply({ saved: false, error: `I emptied ${kit} in ${rec.warehouses.map((w) => w.name).join(", ")}, but Sellercloud still shows ${whText(market)} after 2 minutes, so I didn't set its recipe. Nothing was broken down or assembled. Check it in Sellercloud, then press Run again.`, plan });
+    await recDel(zk, kit, state);
+    return reply({ saved: false, error: `I emptied ${kit} in ${rec.warehouses.map((w) => w.name).join(", ")}, but Sellercloud still shows ${whText(market)} after 2 minutes, so I didn't ${swap ? "swap" : "set"} its recipe. Nothing was broken down or assembled. Check it in Sellercloud, then press Run again.`, plan });
   }
   const bad = market.filter((w) => !(w.physical > 0));
   if (bad.length)
@@ -2152,16 +2164,16 @@ async function emptyFinalForKit(env, kit, body, state, reply, plan, tag) {
     try {
       await scPut(env, "/Inventory/AdjustPhysicalInventory", {
         WarehouseID: w.id, ProductID: kit, Qty: w.physical, AdjustmentType: 0,
-        Reason: `Emptied to set ${kit}'s first kit recipe; ${w.name || "this warehouse"} refills on its own (${tag})`,
+        Reason: `Emptied to ${swap ? "swap" : "set"} ${kit}'s ${swap ? "" : "first "}kit recipe; ${w.name || "this warehouse"} refills on its own (${tag})`,
       });
       done.push({ id: w.id, name: w.name || "warehouse " + w.id, qty: w.physical });
     } catch (e) {
-      if (done.length) await recSet("finalzero", kit, { at: Date.now(), warehouses: done }, state);
-      return reply({ saved: false, error: `Couldn't empty ${kit} in ${w.name || "warehouse " + w.id}: ${e.message || e}${done.length ? ` Already emptied: ${done.map((d) => `${d.name} (${d.qty})`).join(", ")}.` : ""} Its recipe wasn't set. Nothing was broken down or assembled.`, plan });
+      if (done.length) await recSet(zk, kit, { at: Date.now(), warehouses: done }, state);
+      return reply({ saved: false, error: `Couldn't empty ${kit} in ${w.name || "warehouse " + w.id}: ${e.message || e}${done.length ? ` Already emptied: ${done.map((d) => `${d.name} (${d.qty})`).join(", ")}.` : ""} Its recipe wasn't ${swap ? "swapped" : "set"}. Nothing was broken down or assembled.`, plan });
     }
   }
-  await recSet("finalzero", kit, { at: Date.now(), warehouses: done }, state);
-  return reply({ saved: false, continue: true, message: `Took ${kit} to 0 in ${done.map((d) => `${d.name} (${d.qty})`).join(", ")} so it can get its recipe. That count refills on its own; I don't put it back.`, plan });
+  await recSet(zk, kit, { at: Date.now(), warehouses: done }, state);
+  return reply({ saved: false, continue: true, message: `Took ${kit} to 0 in ${done.map((d) => `${d.name} (${d.qty})`).join(", ")} ${swap ? "so its recipe can be swapped" : "so it can get its recipe"}. That count refills on its own; I don't put it back.`, plan });
 }
 async function binQtyOf(env, sku, bin) {
   return ((await productBins(env, sku)).bins.find((b) => b.bin.toLowerCase() === bin.toLowerCase()) || {}).qty || 0;
@@ -2186,7 +2198,7 @@ async function adjustBinBy(env, sku, bin, qty, reason, waits = 10) {
 // What a step will do: "skip" when it's already in place, otherwise what gets done.
 function actionFor(st) {
   if (st.step === "0.1 product") return st.state.startsWith("found") ? "skip" : st.state === "to create" ? "create" : "stop";
-  if (st.step === "source kit" || st.step === "final kit") return st.state === "ready" ? "skip" : st.state === "to set" || st.state === "to change" ? "set" : "stop";
+  if (st.step === "source kit" || st.step === "final kit") return st.state === "ready" ? "skip" : st.state === "to set" || st.state === "to change" || st.state === "to swap" ? "set" : "stop";
   if (st.step === "empty leftover") return st.qty > 0 ? "adjust" : "skip";
   if (st.step === "empty source") return "zero";
   if (st.step === "put back source") return "restore";
@@ -2726,12 +2738,13 @@ async function mixAsIsPlan(env, q, skus, finalSku, fromBin, produced) {
   const fc = final.components || [];
   const sameSet = fc.length === want.length && want.every((w) => fc.some((c) => c.sku.toLowerCase() === w.sku.toLowerCase()));
   const fState = sameSet ? (want.every((w) => fc.find((c) => c.sku.toLowerCase() === w.sku.toLowerCase()).perKit === w.perKit) ? "ready" : "to change")
-    : fc.length ? "different" : "to set";
-  if (fState === "different") problems.push(`${finalSku} is already a kit of ${fc.map((c) => `${c.sku} × ${c.perKit}`).join(", ")}, not of ${skus.join(" + ")}. Change its Kit tab first.`);
+    : fc.length ? "to swap" : "to set";
   const recipeText = (list) => list.map((w) => `${w.perKit} ${w.sku}`).join(" + ");
+  const moves = fState === "to change" || fState === "to swap";
   steps.push({ step: "final kit", sku: finalSku, state: fState, current: fc, want: { parts: want }, size: per,
-    recipeFrom: fState === "to change" ? fc.map((c) => ({ sku: c.sku, perKit: c.perKit })) : null, recipeTo: fState === "to change" ? want : null,
+    recipeFrom: moves ? fc.map((c) => ({ sku: c.sku, perKit: c.perKit })) : null, recipeTo: moves ? want : null,
     summary: fState === "ready" ? `Kit recipe already ${recipeText(want)} per kit.` : fState === "to change" ? `Set kit recipe ${recipeText(fc)} → ${recipeText(want)} per kit.`
+      : fState === "to swap" ? `Swap kit recipe ${recipeText(fc)} → ${recipeText(want)} per kit.`
       : fState === "to set" ? `Set the kit recipe to ${recipeText(want)} per kit.` : null });
   const parts = want.map((w) => {
     const src = sources.find((x) => x.sku.toLowerCase() === w.sku.toLowerCase());
@@ -2890,13 +2903,14 @@ async function mixPlan(env, q) {
   const sameSet = want && fc.length === want.length && want.every((w) => fc.some((c) => c.sku.toLowerCase() === w.sku.toLowerCase()));
   const fState = !want ? (fc.length ? "different" : "to set") : sameSet
     ? (want.every((w) => fc.find((c) => c.sku.toLowerCase() === w.sku.toLowerCase()).perKit === w.perKit) ? "ready" : "to change")
-    : fc.length ? "different" : "to set";
-  if (fState === "different" && want) problems.push(`${finalSku} is already a kit of ${fc.map((c) => `${c.sku} × ${c.perKit}`).join(", ")}, not of this mix's 0.1 products. Change its Kit tab first.`);
+    : fc.length ? "to swap" : "to set";
   const recipeText = (list) => list.map((w) => `${w.perKit} ${w.sku}`).join(" + ");
+  const moves = fState === "to change" || fState === "to swap";
   steps.push({ step: "final kit", sku: finalSku, state: fState, current: fc, want: want ? { parts: want } : null, size: finalSize,
-    recipeFrom: fState === "to change" ? fc.map((c) => ({ sku: c.sku, perKit: c.perKit })) : null, recipeTo: fState === "to change" ? want : null,
+    recipeFrom: moves ? fc.map((c) => ({ sku: c.sku, perKit: c.perKit })) : null, recipeTo: moves ? want : null,
     summary: !want ? null : fState === "ready" ? `Kit recipe already ${recipeText(want)} per kit.`
       : fState === "to change" ? `Set kit recipe ${recipeText(fc)} → ${recipeText(want)} per kit.`
+      : fState === "to swap" ? `Swap kit recipe ${recipeText(fc)} → ${recipeText(want)} per kit.`
       : fState === "to set" ? `Set the kit recipe to ${recipeText(want)} per kit.` : null });
   steps.push({ step: "assemble", sku: finalSku, qty: produced, fromBin: bBin, parts: allParts ? parts : null,
     summary: allParts ? `${produced} kits × (${recipeText(parts)}), one assembly from bin ${bBin}.` : null });
@@ -2960,8 +2974,14 @@ async function mixSetupStep(env, body) {
       await recSet("kitjob", kit, { jobId: sent2.jobId, at: Date.now(), parts: x.want.parts, overwrite: false, retried: true }, state);
       return reply({ saved: false, continue: true, message: `Sellercloud hadn't shown ${kit}'s new recipe yet, so I sent it once more. Waiting for it to show.`, plan });
     }
+    if (x.step === "final kit" && x.state === "to swap" && job.swap && x.want) {
+      const sw = await swapFinish(env, kit, x.want.parts.map((w) => ({ sku: w.sku, perKit: w.perKit })), job, state, tag);
+      if (sw) return reply({ ...sw, plan });
+    }
     await recDel("kitjob", kit, state);
     const logs = await jobLogs(env, job.jobId);
+    if (x.step === "final kit" && x.state === "to swap")
+      return reply({ saved: false, error: `Sellercloud shows ${kit}'s recipe as ${swapText(x.current || [])}, not ${x.want ? swapText(x.want.parts) : "the new recipe"} per kit, after the swap. Nothing was broken down or assembled.${j.said ? ` Import job ${job.jobId}: ${j.said.slice(0, 200)}.` : ""}${logText(logs)} Check its Kit tab, then press Assemble again.`, jobLog: logs, plan });
     if (x.step === "final kit" && x.state === "to change")
       return reply({ saved: false, error: `Sellercloud still doesn't show ${kit}'s new recipe after sending it twice. Nothing was broken down or assembled.${j.said ? ` Import job ${job.jobId}: ${j.said.slice(0, 200)}.` : ""}${logText(logs)} You can change it in its Kit tab, then press Run again.`, jobLog: logs, plan });
     return reply({ saved: false, pending: true, message: `Sellercloud hadn't shown ${kit}'s kit after 2 minutes.${j.said ? ` Import job ${job.jobId}: ${j.said.slice(0, 200)}.` : ""}${logText(logs)} Check its Kit tab in a minute, then press Run again.`, jobLog: logs, plan });
@@ -3013,6 +3033,13 @@ async function mixSetupStep(env, body) {
   if (fk) {
     if (!fk.want || fk.want.parts.some((w) => !Number.isInteger(w.perKit) || w.perKit < 1)) return reply({ saved: false, error: "A kit qty isn't a whole number.", plan });
     const kit = plan.final.sku, change = fk.state === "to change";
+    if (fk.state === "to swap") {
+      const z = await emptyFinalForKit(env, kit, body, state, reply, plan, tag, true); if (z) return z;
+      const sentS = await sendKitRows(env, fk.want.parts.map((w) => ({ kit, part: w.sku, perKit: w.perKit })), true);
+      if (sentS.error) return reply({ saved: false, error: `Swapping ${kit}'s recipe: ${sentS.error} Nothing was broken down or assembled.`, plan });
+      await recSet("kitjob", kit, { jobId: sentS.jobId, at: Date.now(), parts: fk.want.parts, overwrite: true, swap: true }, state);
+      return reply({ saved: false, continue: true, message: `Sent ${kit}'s new recipe to Sellercloud (${fk.summary.replace(/^Swap kit recipe /, "").replace(/\.$/, "")}). Waiting for it to show.`, plan });
+    }
     if (change) {
       const e = await editKitParts(env, kit, fk.want.parts.map((w) => ({ sku: w.sku, perKit: w.perKit })), "Recipe for this mix run");
       if (e.ok) return reply({ saved: false, continue: true, message: `Changed ${kit}'s recipe in Sellercloud (${fk.summary.replace(/^Set (the )?kit recipe (to )?/, "").replace(/\.$/, "")}).`, plan });
@@ -3214,7 +3241,7 @@ function jobLabel(s, plan) {
     case "empty source": return `Emptying ${src} to set its kit`;
     case "source kit": return `Setting ${src} as a kit`;
     case "put back source": return `Putting ${src} back`;
-    case "final kit": return s.state === "to change" ? `Changing ${fin}'s recipe` : `Setting ${fin}'s recipe`;
+    case "final kit": return s.state === "to change" ? `Changing ${fin}'s recipe` : s.state === "to swap" ? `Swapping ${fin}'s recipe` : `Setting ${fin}'s recipe`;
     case "disassemble": return `Breaking down ${src}`;
     case "assemble": return plan.split ? `Assembling ${s.qty} × ${fin} into bin ${s.toBin}` : `Assembling ${plan.produced} × ${fin}`;
     case "empty leftover": return `Removing leftover ${s.sku || "0.1"}`;
@@ -3796,8 +3823,14 @@ async function setupStep(env, body) {
       await recSet("kitjob", kit, { jobId: sent2.jobId, at: Date.now(), part: r2.part, perKit: r2.perKit, overwrite: false, retried: true }, state);
       return reply({ saved: false, continue: true, message: `Sellercloud hadn't shown ${kit}'s new recipe yet, so I sent it once more. Waiting for it to show.`, plan });
     }
+    if (x.state === "to swap" && job.swap && x.want) {
+      const sw = await swapFinish(env, kit, [{ sku: x.want.sku, perKit: x.want.perKit }], job, state, tag);
+      if (sw) return reply({ ...sw, plan });
+    }
     await recDel("kitjob", kit, state);
     const logs = await jobLogs(env, job.jobId);
+    if (x.state === "to swap")
+      return reply({ saved: false, error: `Sellercloud shows ${kit}'s recipe as ${swapText(x.current || [])}, not ${x.want ? `${x.want.perKit} ${x.want.sku}` : "the new recipe"} per kit, after the swap. Nothing was broken down or assembled.${j.said ? ` Import job ${job.jobId}: ${j.said.slice(0, 200)}.` : ""}${logText(logs)} Check its Kit tab, then press Assemble again.`, jobLog: logs, plan });
     if (x.state === "to change")
       return reply({ saved: false, error: `Sellercloud still shows ${kit}'s recipe as ${x.recipeFrom}, not ${x.recipeTo} ${x.want?.sku || ""} per kit, after sending the change twice. Nothing was broken down or assembled.${j.said ? ` Import job ${job.jobId}: ${j.said.slice(0, 200)}.` : ""}${logText(logs)} You can change it in its Kit tab, then press Run again.`, jobLog: logs, plan });
     return reply({ saved: false, pending: true, message: `Sellercloud hadn't shown ${kit}'s kit after 2 minutes.${j.said ? ` Import job ${job.jobId}: ${j.said.slice(0, 200)}.` : ""}${logText(logs)} Check its Kit tab in a minute, then press Run again.`, jobLog: logs, plan });
@@ -3823,7 +3856,7 @@ async function setupStep(env, body) {
   }
   const rows = plan.steps.filter((x) => (x.step === "source kit" || x.step === "final kit") && x.action === "set")
     .map((x) => ({ kit: x.step === "source kit" ? plan.source.sku : plan.final.sku, part: x.want.sku, perKit: x.want.perKit,
-      change: x.state === "to change" ? { from: x.recipeFrom, to: x.recipeTo } : null }));
+      change: x.state === "to change" ? { from: x.recipeFrom, to: x.recipeTo } : null, swap: x.state === "to swap" ? { from: x.recipeFrom } : null }));
   if (rows.some((r) => !Number.isInteger(r.perKit) || r.perKit < 1)) return reply({ saved: false, error: "A kit qty isn't a whole number.", plan });
   rows.sort((p, q) => (p.kit === plan.source.sku ? 0 : 1) - (q.kit === plan.source.sku ? 0 : 1));
   const r = rows[0];
@@ -3846,6 +3879,13 @@ async function setupStep(env, body) {
     const e = await editKitParts(env, r.kit, [{ sku: r.part, perKit: r.perKit }], `Recipe for this run (${tag})`);
     if (e.ok) return reply({ saved: false, continue: true, message: `Changed ${r.kit}'s recipe in Sellercloud: ${r.change.from} → ${r.change.to} ${r.part} per kit.`, plan });
     if (e.error) return reply({ saved: false, critical: !!e.critical, error: `Changing ${r.kit}'s recipe: ${e.error} Nothing was broken down or assembled.`, plan });
+  }
+  if (r.swap) {
+    const z = await emptyFinalForKit(env, r.kit, body, state, reply, plan, tag, true); if (z) return z;
+    const sentS = await sendKit(env, { kit: r.kit, part: r.part, perKit: r.perKit }, true);
+    if (sentS.error) return reply({ saved: false, error: `Swapping ${r.kit}'s recipe: ${sentS.error} Nothing was broken down or assembled.`, plan });
+    await recSet("kitjob", r.kit, { jobId: sentS.jobId, at: Date.now(), part: r.part, perKit: r.perKit, overwrite: true, swap: true }, state);
+    return reply({ saved: false, continue: true, message: `Sent ${r.kit}'s new recipe to Sellercloud (${swapText(r.swap.from)} → ${r.perKit} ${r.part} per kit). Waiting for it to show.`, plan });
   }
   if (r.kit === plan.final.sku && !r.change) { const z = await emptyFinalForKit(env, r.kit, body, state, reply, plan, tag); if (z) return z; }
   const sent = await sendKit(env, { kit: r.kit, part: r.part, perKit: r.perKit }, !!r.change);
@@ -3941,14 +3981,17 @@ const kitToolParts = (dto) => (dto.Items || []).map((i) => ({ sku: String(i.Chil
 // (and the item count), leave every other field as loaded, Save, then Load again. Goes on only when the kit reads back
 // with exactly the same parts and the new qtys. Never adds or drops a part: a recipe with a new or missing part goes
 // through the import. { unsupported } when the parts differ; { ok, got } or { error, got } otherwise.
-async function editKitParts(env, kit, want, note) {
+async function editKitParts(env, kit, want, note, opts = {}) {
   const lc = (x) => String(x).toLowerCase();
   const same = (a, b) => a.length === b.length && b.every((w) => a.some((c) => lc(c.sku) === lc(w.sku)));
   const exact = (got) => same(got, want) && want.every((w) => got.find((x) => lc(x.sku) === lc(w.sku)).perKit === w.perKit);
   const show = (got) => got.map((x) => `${x.perKit} ${x.sku}`).join(" + ") || "no parts";
   const dto = await kitToolLoad(env, kit);
   const cur = kitToolParts(dto);
-  if (!same(cur, want)) return { unsupported: true, reason: "parts differ" };
+  // opts.drop: every new part is already there; the extra (old) parts are left out of the Save.
+  const dropping = !!opts.drop && want.every((w) => cur.some((c) => lc(c.sku) === lc(w.sku))) && cur.length > want.length;
+  if (!same(cur, want) && !dropping) return { unsupported: true, reason: "parts differ" };
+  if (dropping) dto.Items = dto.Items.filter((it) => want.some((w) => lc(w.sku) === lc(it.ChildProductID)));
   if (exact(cur)) return { ok: true, got: cur };
   if (new Set(cur.map((x) => lc(x.sku))).size !== cur.length) return { error: `${kit} has a part listed twice in its Kit tab; fix it there first.`, got: cur };
 
@@ -3981,6 +4024,20 @@ async function editKitParts(env, kit, want, note) {
     if (exact(got)) return { ok: true, got };
   }
   return { error: `${kit} reads back as ${show(got)} after the save${kitToolSaid(saved) ? ` (Sellercloud said: ${kitToolSaid(saved)})` : ""}.`, got };
+}
+
+// After a swap import has had its wait: when Sellercloud added the new part(s) but kept an old one, drop the old one
+// through the Kit tab (Load, Save without it, Load again; exact read-back or stop). null = nothing to do here (the
+// caller reports what Sellercloud shows); otherwise a reply body. Never assembles anything.
+async function swapFinish(env, kit, want, job, state, tag) {
+  if (job.dropped) return null;
+  let e;
+  try { e = await editKitParts(env, kit, want, `Recipe swap (${tag})`, { drop: true }); }
+  catch (err) { return { saved: false, error: `Swapping ${kit}'s recipe: ${err.message || err} Nothing was broken down or assembled.` }; }
+  if (e.unsupported) return null;
+  await recSet("kitjob", kit, { ...job, dropped: true }, state);
+  if (e.ok) return { saved: false, continue: true, message: `Swapped ${kit}'s recipe in Sellercloud: now ${swapText(e.got)} per kit.` };
+  return { saved: false, critical: !!e.critical, error: `Swapping ${kit}'s recipe: ${e.error} Nothing was broken down or assembled.` };
 }
 
 // Dec 3 (Shragy: "when a kit is a all component it should change it and finish it if it has inventory then empty if
