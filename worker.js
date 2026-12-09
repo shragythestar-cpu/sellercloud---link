@@ -5762,6 +5762,10 @@ function labelsSlimDay(day) {
         const name = rest.productName || rest.sku || "";
         rest.scSku = "WAIT " + lNormTitle(name).slice(0, 60);
         rest.productName = "Waiting for its exact size, press Check first: " + name;
+      } else if (!rest.scSku && rest.temuSku) {
+        // The order's product has no Sellercloud SKU: its own row per Temu SKU ID, never the title's.
+        rest.scSku = "TEMU ID " + rest.temuSku;
+        rest.productName = `Not linked to a Sellercloud SKU (Temu SKU ID ${rest.temuSku}): ` + (rest.productName || rest.sku || "");
       }
       if (rest.scSku && rest.productName) rest.sku = "";
       return rest;
