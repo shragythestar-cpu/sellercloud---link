@@ -2411,7 +2411,18 @@ async function continueZeroed(env, sourceSku, body, state, reply, tag, wantOf) {
     if (!job) {
       // Wait for every warehouse to show 0, then send the kit.
       const totals = await warehouseTotals(env, sourceSku);
-      const left = totals.filter((w) => w.physical !== 0 || w.available !== 0);
+      if (totals.length) {
+        const info = await warehouseInfo(env, totals.map((w) => w.id)).catch(() => ({}));
+        for (const w of totals) if (!w.name) w.name = info[w.id]?.name || null;
+      }
+      // Dec 10 (Shragy: "you can empty fba and it comes back automatically"): FBA, FBA Interim and WFS don't hold
+      // up the source's kit; once everything else is at 0 they're taken to 0 here (not put back).
+      const left = totals.filter((w) => !isSwapZeroWh(env, w) && (w.physical !== 0 || w.available !== 0));
+      if (!left.length) {
+        const z = await emptyFinalForKit(env, sourceSku, body, state, reply, null, tag);
+        if (z && !z.continue) return finish({ saved: false, error: `${z.error || "Couldn't empty " + sourceSku + " in FBA, FBA Interim or WFS."} Its Skustack stock was put back.` });
+        if (z) return z;
+      }
       if (left.length) {
         if (Date.now() - (zeroed.at || 0) > ZERO_WAIT_MS)
           return finish({ saved: false, error: `Sellercloud still showed ${sourceSku} with stock after emptying (${left.map((w) => `${w.name || "warehouse " + w.id}: physical ${w.physical}, available ${w.available}`).join("; ")}), so I didn't set the kit. Its stock was put back.` });
