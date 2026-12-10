@@ -2046,9 +2046,16 @@ async function sourceStock(env, sku) {
   const rows = (Array.isArray(data) ? data : data ? [data] : []).map((w) => ({
     id: Number(w.WarehouseID ?? 0), name: w.WarehouseName ?? null, physical: num(w.PhysicalQty), available: num(w.AvailableQty),
   }));
-  const elsewhere = rows.filter((r) => r.id !== wh && (r.physical !== 0 || r.available !== 0));
+  let elsewhere = rows.filter((r) => r.id !== wh && (r.physical !== 0 || r.available !== 0));
+  // Dec 10: FBA, FBA Interim and WFS counts don't block; they're taken to 0 (not put back) right before the
+  // source's kit is set, same as a final's first recipe (Shragy, Dec 9: "Empty FBA Interim too").
+  if (elsewhere.length) {
+    const info = await warehouseInfo(env, elsewhere.map((r) => r.id)).catch(() => ({}));
+    for (const r of elsewhere) if (!r.name) r.name = info[r.id]?.name || null;
+    elsewhere = elsewhere.filter((r) => !isSwapZeroWh(env, r));
+  }
   if (elsewhere.length)
-    return { bins: [], total: 0, problem: `${sku} has stock outside Skustack (${elsewhere.map((r) => `${r.name || "warehouse " + r.id}: ${r.physical}`).join(", ")}). It must be at 0 everywhere to become a kit, and I only empty Skustack bins. Move it first.` };
+    return { bins: [], total: 0, problem: `${sku} has stock outside Skustack (${elsewhere.map((r) => `${r.name || "warehouse " + r.id}: ${r.physical}`).join(", ")}). It must be at 0 everywhere to become a kit, and I only empty Skustack bins and FBA, FBA Interim and WFS. Move it first.` };
   const here = rows.find((r) => r.id === wh) || { physical: 0, available: 0 };
   const bins = (await productBins(env, sku)).bins.filter((b) => b.qty !== 0).map((b) => ({ bin: b.bin, qty: b.qty }));
   const total = bins.reduce((a, b) => a + b.qty, 0);
@@ -3024,6 +3031,7 @@ async function mixSetupStep(env, body) {
       }
       return reply({ saved: false, continue: true, message: `Took ${emptyStep.total} of ${r.kit} out of ${emptyStep.bins.map((e) => "bin " + e.bin).join(", ")} to set its kit. It goes back right after.`, plan });
     }
+    { const z = await emptyFinalForKit(env, r.kit, body, state, reply, plan, tag); if (z) return z; } // FBA, FBA Interim, WFS to 0
     const sent = await sendKit(env, r, false);
     if (sent.error) return reply({ saved: false, error: `Setting ${r.kit}: ${sent.error}`, plan });
     await recSet("kitjob", r.kit, { jobId: sent.jobId, at: Date.now(), part: r.part, perKit: r.perKit }, state);
@@ -3888,7 +3896,8 @@ async function setupStep(env, body) {
     await recSet("kitjob", r.kit, { jobId: sentS.jobId, at: Date.now(), part: r.part, perKit: r.perKit, overwrite: true, swap: true }, state);
     return reply({ saved: false, continue: true, message: `Sent ${r.kit}'s new recipe to Sellercloud (${swapText(r.swap.from)} → ${r.perKit} ${r.part} per kit). Waiting for it to show.`, plan });
   }
-  if (r.kit === plan.final.sku && !r.change) { const z = await emptyFinalForKit(env, r.kit, body, state, reply, plan, tag); if (z) return z; }
+  // The final's first recipe and the source's kit both need FBA, FBA Interim and WFS at 0 first (Dec 10: source too).
+  if (!r.change) { const z = await emptyFinalForKit(env, r.kit, body, state, reply, plan, tag); if (z) return z; }
   const sent = await sendKit(env, { kit: r.kit, part: r.part, perKit: r.perKit }, !!r.change);
   if (sent.error) return reply({ saved: false, error: `${r.change ? "Changing" : "Setting"} ${r.kit}${r.change ? "'s recipe" : ""}: ${sent.error}`, plan });
   await recSet("kitjob", r.kit, { jobId: sent.jobId, at: Date.now(), part: r.part, perKit: r.perKit, overwrite: !!r.change }, state);
