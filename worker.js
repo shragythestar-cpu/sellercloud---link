@@ -2059,7 +2059,9 @@ async function sourceStock(env, sku) {
   const here = rows.find((r) => r.id === wh) || { physical: 0, available: 0 };
   const bins = (await productBins(env, sku)).bins.filter((b) => b.qty !== 0).map((b) => ({ bin: b.bin, qty: b.qty }));
   const total = bins.reduce((a, b) => a + b.qty, 0);
-  if (bins.some((b) => b.qty < 0) || total !== here.physical || total !== here.available)
+  // Dec 10: units reserved for orders (available below physical) don't block. The bins are emptied and put back
+  // exactly; orders keep their reservation, and Sellercloud only refuses a kit while available is above 0.
+  if (bins.some((b) => b.qty < 0) || total !== here.physical || here.available > here.physical)
     return { bins: [], total: 0, problem: `${sku}'s stock in Skustack doesn't add up (physical ${here.physical}, available ${here.available}, in bins ${total}). It may be reserved for orders. I won't empty it; check it in Sellercloud.` };
   return { bins, total, problem: null };
 }
@@ -2417,7 +2419,7 @@ async function continueZeroed(env, sourceSku, body, state, reply, tag, wantOf) {
       }
       // Dec 10 (Shragy: "you can empty fba and it comes back automatically"): FBA, FBA Interim and WFS don't hold
       // up the source's kit; once everything else is at 0 they're taken to 0 here (not put back).
-      const left = totals.filter((w) => !isSwapZeroWh(env, w) && (w.physical !== 0 || w.available !== 0));
+      const left = totals.filter((w) => !isSwapZeroWh(env, w) && (w.physical > 0 || w.available > 0)); // reserved units can leave available below 0
       if (!left.length) {
         const z = await emptyFinalForKit(env, sourceSku, body, state, reply, null, tag);
         if (z && !z.continue) return finish({ saved: false, error: `${z.error || "Couldn't empty " + sourceSku + " in FBA, FBA Interim or WFS."} Its Skustack stock was put back.` });
