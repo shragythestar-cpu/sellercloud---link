@@ -85,6 +85,7 @@
 //   Label downloads (Nov 24): /labels/file honours Range: bytes=a-b (206). POST /labels/file-link {batchId} (Hub key) gives a
 //     15-minute signed link to GET /labels/dl (no key in it), which streams the PDF straight to the browser.: POST /labels/upload (multipart file + data JSON; header X-Labels-Key =
 //     Secret LABELS_KEY, 501 until it's set); GET /labels/batches?from=&to=, /labels/batch?batchId=, /labels/file?batchId=,
+//     /labels/product-days?from=&to=&platform=|otherThan=a,b&carrier= (read-only: per product per day units/labels/spend).
 //     /labels/stats?from=&to=&groupBy=day|week|month, POST /labels/downloaded {batchId,by} (ASSEMBLE_KEY or APP_KEY).
 //     PDFs in KV (TOKEN_KV, labels:file:<batchId>); batches and lines in the SQLite Durable Object LabelStore (binding LABELS).
 //   Scan station (Nov 25): the Hub's FBM printing tab (GET /scan only says so now). With the Hub key:
@@ -5454,6 +5455,15 @@ async function labelsRoute(request, env, path, url) {
       await labelsCall(env, "/downloaded", { batchId, by: String(body.by || "").trim().slice(0, 100) || "Someone" });
       return json({ ok: true });
     }
+    case "/labels/product-days": {
+      // Dec 13 (Shragy: "a breakdown by product, how much we sold of each product by day"; look B). Read-only:
+      // units, labels and spend per product per day. ?platform= keeps one platform (trimmed, case-insensitive,
+      // exact); ?otherThan=a,b,c keeps batches whose platform is none of those (empty included); ?carrier= as /stats.
+      const { from, to } = labelsRange(url);
+      const platform = (url.searchParams.get("platform") || "").trim().slice(0, 60);
+      const otherThan = (url.searchParams.get("otherThan") || "").split(",").map((x) => x.trim()).filter(Boolean).slice(0, 20);
+      return json(await labelsCall(env, "/product-days", { from, to, platform, otherThan, carrier: labelsCarrierParam(url) }));
+    }
     case "/labels/stats": {
       const { from, to } = labelsRange(url);
       const groupBy = (url.searchParams.get("groupBy") || "day").toLowerCase();
@@ -6437,6 +6447,37 @@ export class LabelStore {
     if (path === "/unlink") {
       this.sql.exec("DELETE FROM upc_links WHERE upc = ? AND sku = ?", body.upc, body.sku);
       return out({ ok: true });
+    }
+    if (path === "/product-days") {
+      const { from, to, carrier: only } = body;
+      const want = String(body.platform || "").trim().toLowerCase();
+      const not = new Set((Array.isArray(body.otherThan) ? body.otherThan : []).map((x) => String(x).trim().toLowerCase()));
+      const keep = (p) => { const v = String(p || "").trim().toLowerCase(); return want ? v === want : not.size ? !not.has(v) : true; };
+      const brows = this.sql.exec("SELECT * FROM batches WHERE date >= ? AND date <= ? ORDER BY date", from, to).toArray().filter((b) => keep(b.platform));
+      const blines = this.linesFor(brows.map((b) => b.batch_id));
+      const r2 = (x) => Math.round((x || 0) * 100) / 100;
+      const prods = new Map();
+      const days = new Map();
+      for (const b of brows) {
+        const ls = blines.get(b.batch_id) || [];
+        const lc = only ? carrierInfo(b.carrier, ls).lineCarriers : null;
+        ls.forEach((l, i) => {
+          if (lc && lc[i] !== only) return;
+          const sku = String(l.sku || "").trim() || "(no SKU)";
+          const p = prods.get(sku) || { sku, productName: "", units: 0, labels: 0, spend: 0, days: {} };
+          if (l.productName && l.productName > p.productName) p.productName = l.productName;
+          const d = p.days[b.date] || { units: 0, labels: 0, spend: 0 };
+          d.units += l.qty || 0; d.labels++; d.spend += l.cost || 0; p.days[b.date] = d;
+          p.units += l.qty || 0; p.labels++; p.spend += l.cost || 0;
+          prods.set(sku, p);
+          const t = days.get(b.date) || { date: b.date, units: 0, labels: 0, spend: 0 };
+          t.units += l.qty || 0; t.labels++; t.spend += l.cost || 0; days.set(b.date, t);
+        });
+      }
+      const products = [...prods.values()].sort((a, b) => b.units - a.units || (a.sku < b.sku ? -1 : 1)).map((p) => ({
+        sku: p.sku, productName: p.productName, units: p.units, labels: p.labels, spend: r2(p.spend),
+        days: Object.fromEntries(Object.entries(p.days).map(([k, v]) => [k, { units: v.units, labels: v.labels, spend: r2(v.spend) }])) }));
+      return out({ from, to, products, days: [...days.values()].sort((a, b) => (a.date < b.date ? -1 : 1)).map((d) => ({ ...d, spend: r2(d.spend) })), batches: brows.length });
     }
     if (path === "/stats") {
       const { from, to, groupBy, carrier: only } = body;
