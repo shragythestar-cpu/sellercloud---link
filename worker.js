@@ -5583,11 +5583,19 @@ async function labelsAddScSkus(env, day, date) {
       const data = await scGet(env, "/Orders", { pageNumber: 1, pageSize: 25, orderSourceOrderIDList: ids.slice(i, i + 25) });
       orders.push(...(data?.Items || []));
     }
+    // Dec 14: Walmart labels can carry the Sellercloud order ID itself, so plain numbers not found above are read by it.
+    const got = new Set(orders.map((o) => String(o.OrderSourceOrderID || "").trim()));
+    const byId = ids.filter((x) => !got.has(x) && /^\d{6,10}$/.test(x));
+    for (let i = 0; i < byId.length && Date.now() < stopAt; i += 25) {
+      let data = null;
+      try { data = await scGet(env, "/Orders", { pageNumber: 1, pageSize: 25, orderIDs: byId.slice(i, i + 25) }); } catch { break; }
+      orders.push(...(data?.Items || []));
+    }
     const seen = new Map();
     // Two passes: single-product orders first, then mixed orders by elimination or matching name.
     for (let pass = 0; pass < 2; pass++) {
       for (const o of orders) {
-        const titles = [...(byOrder.get(String(o.OrderSourceOrderID || "").trim()) || [])];
+        const titles = [...(byOrder.get(String(o.OrderSourceOrderID || "").trim()) || byOrder.get(String(o.ID ?? "").trim()) || [])];
         const items = (o.Items || []).filter((i) => i?.ProductID);
         const pids = [...new Set(items.map((i) => String(i.ProductID)))];
         if (!titles.length || !pids.length) continue;
@@ -7318,14 +7326,25 @@ async function labelsCheckRun(env, date, opts = {}) {
   const wmLeft = new Set();
   if (wmCo != null) {
     const wmIds = [...new Set(todo.filter((p) => p.plat === "walmart").flatMap((p) => p.lines.map((l) => String(l.orderId || "").trim())).filter((x) => x && asked.has(x) && !sc.has(x)))];
-    if (wmIds.length) {
+    // Dec 14 (Shragy's screenshot: label 11073936 is Sellercloud's own order #11073936): a Walmart label can carry the
+    // Sellercloud order ID itself, so plain numbers are read straight by Sellercloud order ID first (orderIDs).
+    const scIds = wmIds.filter((x) => /^\d{6,10}$/.test(x));
+    for (let i = 0; i < scIds.length; i += 25) {
+      if (Date.now() > deadline - 5000) break;
+      const part = scIds.slice(i, i + 25);
+      let data = null;
+      try { data = await scGet(env, "/Orders", { pageNumber: 1, pageSize: 25, orderIDs: part }); }
+      catch (e) { console.log("walmart order id lookup stopped: " + String(e?.message || e).slice(0, 200)); break; }
+      for (const o of data?.Items || []) { const k = String(o.ID ?? "").trim(); if (part.includes(k)) sc.set(k, o); }
+    }
+    if (wmIds.some((x) => !sc.has(x))) {
       try {
         const wr = await labelsWmResolve(env, wmCo, date, wmIds, sc, deadline - 4000);
         for (const x of wr.left) { wmLeft.add(x); asked.delete(x); }
       } catch (e) { console.log("walmart order lookup stopped: " + String(e?.message || e).slice(0, 200)); }
-      for (const x of wmIds) if (sc.has(x)) ordAdd[x] = labelsOrdEntry([sc.get(x)]);
       if (wmLeft.size) partial = true;
     }
+    for (const x of wmIds) if (sc.has(x)) ordAdd[x] = labelsOrdEntry([sc.get(x)]);
   }
   // Dec 9: the orders just read also give each line its own product (Temu SKU ID and Sellercloud SKU).
   try {
@@ -7391,7 +7410,7 @@ async function labelsCheckRun(env, date, opts = {}) {
     // shipped skips it (nothing to mark). r.notInSc tells the two apart.
     if (orders.length === 1 && !o) r.notInSc = true;
     // Dec 14: Walmart orders do come into Sellercloud, so a Walmart label whose order isn't there is not good.
-    if (wm && orders.length === 1 && !o) other("order " + orders[0] + " not found in Sellercloud (looked up as Order Source Order ID, in the Walmart company's orders of the last 7 days, and by Sellercloud search)");
+    if (wm && orders.length === 1 && !o) other("order " + orders[0] + " not found in Sellercloud (looked up as Sellercloud order ID, as Order Source Order ID, in the Walmart company's orders of the last 7 days, and by Sellercloud search)");
     // Nov 27 (Shragy: mixed slips): one label for several orders still needs a packing slip that lists what goes in
     // that box, so the slip gets every order number and the items of each order Sellercloud has. Judging is unchanged.
     if (orders.length > 1) {
