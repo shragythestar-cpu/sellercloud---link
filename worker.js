@@ -6268,6 +6268,7 @@ async function nyRead(env) {
   return { connected: true, ...d };
 }
 
+const LFIX_WM_1215 = "hide-dup-walmart-2026-12-15";
 export class LabelStore {
   constructor(state) {
     this.sql = state.storage.sql;
@@ -6288,6 +6289,36 @@ export class LabelStore {
     // Deleted batches (Dec 4): what was removed, when and by whom.
     this.sql.exec(`CREATE TABLE IF NOT EXISTS deleted_batches (batch_id TEXT NOT NULL, date TEXT, platform TEXT, labels INTEGER, units INTEGER,
       total_cost REAL, deleted_at TEXT NOT NULL, by TEXT)`);
+    // Moved batches (Dec 14): a batch taken off a day without deleting it keeps its own date here, so it can be put back.
+    this.sql.exec("CREATE TABLE IF NOT EXISTS moved_batches (batch_id TEXT NOT NULL, from_date TEXT, to_date TEXT, reason TEXT, at TEXT)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS fixes (name TEXT PRIMARY KEY, at TEXT, note TEXT)");
+    if (!this.sql.exec("SELECT name FROM fixes WHERE name = ?", LFIX_WM_1215).toArray().length) {
+      let note = "";
+      try { note = this.hideDupWalmart1215(); } catch (e) { note = "stopped: " + String(e?.message || e).slice(0, 200); }
+      this.sql.exec("INSERT OR REPLACE INTO fixes (name, at, note) VALUES (?, ?, ?)", LFIX_WM_1215, new Date().toISOString(), note);
+    }
+  }
+  // Dec 14 (Shragy: "tomorrows date has todays Walmart orders please remove" / "only for tomorrow not today"): once,
+  // each Dec 15 Walmart batch whose every label (by tracking number, or order number when there is none) is also on a
+  // Dec 14 Walmart batch is moved off Dec 15 to the date "hidden-2026-12-15", which no day or range shows. Nothing is
+  // deleted, Dec 14 is untouched, and a Dec 15 batch with any label not on Dec 14 stays where it is.
+  hideDupWalmart1215() {
+    const isWm = (b) => String(b.platform || "").trim().toLowerCase() === "walmart";
+    const keyOf = (l) => { const t = String(l.tracking || "").toUpperCase().replace(/[^A-Z0-9]/g, ""); if (t) return "t:" + t; const o = String(l.order_id || "").trim(); return o ? "o:" + o : ""; };
+    const today = this.sql.exec("SELECT * FROM batches WHERE date = ?", "2026-12-14").toArray().filter(isWm);
+    const have = new Set();
+    for (const b of today) for (const l of this.sql.exec("SELECT tracking, order_id FROM lines WHERE batch_id = ?", b.batch_id).toArray()) { const k = keyOf(l); if (k) have.add(k); }
+    const tmr = this.sql.exec("SELECT * FROM batches WHERE date = ?", "2026-12-15").toArray().filter(isWm);
+    const moved = [], kept = [];
+    const at = new Date().toISOString();
+    for (const b of tmr) {
+      const keys = this.sql.exec("SELECT tracking, order_id FROM lines WHERE batch_id = ?", b.batch_id).toArray().map(keyOf);
+      if (!keys.length || keys.some((k) => !k || !have.has(k))) { kept.push(b.batch_id + " (" + keys.filter((k) => !k || !have.has(k)).length + " of " + keys.length + " labels not on Dec 14)"); continue; }
+      this.sql.exec("INSERT INTO moved_batches (batch_id, from_date, to_date, reason, at) VALUES (?, ?, ?, ?, ?)", b.batch_id, b.date, "hidden-2026-12-15", "Dec 14 Walmart labels also uploaded on Dec 15", at);
+      this.sql.exec("UPDATE batches SET date = ? WHERE batch_id = ?", "hidden-2026-12-15", b.batch_id);
+      moved.push(b.batch_id + " (" + keys.length + " labels)");
+    }
+    return "Dec 14 Walmart batches " + today.length + "; moved off Dec 15: " + (moved.join(", ") || "none") + "; kept on Dec 15: " + (kept.join(", ") || "none");
   }
   lineRow(l) {
     return { sku: l.sku, productName: l.product_name, qty: l.qty, carrier: l.carrier, service: l.service, tracking: l.tracking, cost: l.cost, orderId: l.order_id, page: l.page };
