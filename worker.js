@@ -7212,6 +7212,77 @@ async function labelsWalmartCo(env) {
   if (id != null) lWalmartCo = { at: Date.now(), id };
   return id;
 }
+// Dec 14 (Shragy: "all walmart orders are in sellercloud"): Walmart has two numbers for one order (the purchase order and
+// the customer order), and the label can carry a different one than Sellercloud's Order Source Order ID. So a Walmart
+// number Sellercloud doesn't know as Order Source Order ID is looked up in an index of the Walmart company's orders of the
+// last 7 days, built from every order-number value on each order and its items (kept in KV, rebuilt after 20 minutes).
+// Read only in Sellercloud.
+const LWMIDX_KEY = "labels:wmidx";
+const lIdNorm = (x) => String(x ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+const lIdDigits = (x) => String(x ?? "").replace(/\D/g, "");
+const lIdKeys = (x) => { const n = lIdNorm(x), d = lIdDigits(x); return [...new Set([n, d.length >= 8 ? "#" + d : ""].filter((k) => k && k.length >= 6))]; };
+function lOrderIdVals(o) {
+  const out = new Set();
+  const skip = /sku|upc|product|asin|track|zip|phone|qty|price|weight|amount|total|cost|date|time|status|warehouse|company|user|item.?id$|^id$/i;
+  const add = (k, v) => { if ((typeof v !== "string" && typeof v !== "number") || skip.test(k)) return; for (const x of lIdKeys(v)) if (x.replace("#", "").length <= 40 && /\d/.test(x)) out.add(x); };
+  for (const [k, v] of Object.entries(o || {})) add(k, v);
+  for (const it of o?.Items || []) for (const [k, v] of Object.entries(it || {})) add(k, v);
+  return out;
+}
+async function labelsWmIndex(env, coId, date, stopAt) {
+  let ix = null;
+  try { ix = env.TOKEN_KV ? await env.TOKEN_KV.get(LWMIDX_KEY, "json") : null; } catch { ix = null; }
+  const from = new Date(Date.parse(date + "T00:00:00Z") - 7 * 86400e3).toISOString().slice(0, 10);
+  if (!ix || ix.co !== coId || ix.from > from || Date.now() - (ix.at || 0) > 20 * 60e3) ix = { co: coId, from, at: Date.now(), page: 0, done: false, m: {} };
+  let changed = false;
+  while (!ix.done && Date.now() < stopAt && ix.page < 150) {
+    let data;
+    try { data = await scGet(env, "/Orders", { pageNumber: ix.page + 1, pageSize: 50, companyID: [coId], createdOnFrom: ix.from + "T00:00:00", OrderBy: "OrderID", IsAscending: true }); }
+    catch (e) { ix.err = String(e?.message || e).slice(0, 160); break; }
+    const items = data?.Items || [];
+    for (const o of items) { const k = String(o.OrderSourceOrderID || "").trim(); if (!k) continue; for (const v of lOrderIdVals(o)) ix.m[v] = k; }
+    ix.page++; changed = true;
+    if (items.length < 50) ix.done = true;
+  }
+  if (ix.page >= 150) ix.done = true;
+  if (changed && env.TOKEN_KV) await env.TOKEN_KV.put(LWMIDX_KEY, JSON.stringify(ix), { expirationTtl: 86400 }).catch(() => {});
+  return ix;
+}
+const lWmFind = (ix, id) => { for (const k of lIdKeys(id)) if (ix?.m?.[k]) return ix.m[k]; return ""; };
+// The Walmart numbers in ids that Sellercloud didn't give by Order Source Order ID: finds each one's real order (index,
+// then Sellercloud's own keyword search for the few left) and puts it in sc under the label's number. Returns
+// { left: numbers not looked up yet (out of time), missed: numbers looked up and not found }.
+async function labelsWmResolve(env, coId, date, ids, sc, stopAt) {
+  const want = ids.filter((x) => !sc.has(x));
+  if (!want.length || coId == null) return { left: [], missed: want };
+  const ix = await labelsWmIndex(env, coId, date, stopAt);
+  const real = new Map();
+  for (const x of want) { const r = lWmFind(ix, x); if (r && r !== x) real.set(x, r); }
+  const reals = [...new Set(real.values())];
+  const got = new Map();
+  for (let i = 0; i < reals.length && Date.now() < stopAt; i += 25) {
+    const data = await scGet(env, "/Orders", { pageNumber: 1, pageSize: 25, orderSourceOrderIDList: reals.slice(i, i + 25) });
+    for (const o of data.Items || []) got.set(String(o.OrderSourceOrderID || "").trim(), o);
+  }
+  const left = [], missed = [];
+  for (const x of want) {
+    const o = real.has(x) ? got.get(real.get(x)) : null;
+    if (o) { sc.set(x, o); continue; }
+    if (real.has(x) || (!ix.done && !ix.err)) { left.push(x); continue; }
+    missed.push(x);
+  }
+  // The index is complete and these still weren't in it: Sellercloud's keyword search, one number at a time, while time lasts.
+  const still = [];
+  for (const x of missed) {
+    if (Date.now() > stopAt) { left.push(x); continue; }
+    let data = null;
+    try { data = await scGet(env, "/Orders", { pageNumber: 1, pageSize: 10, keyword: x, companyID: [coId] }); } catch { data = null; }
+    const keys = new Set(lIdKeys(x));
+    const hit = (data?.Items || []).filter((o) => [...lOrderIdVals(o), ...lIdKeys(o.OrderSourceOrderID)].some((v) => keys.has(v)));
+    if (hit.length === 1) sc.set(x, hit[0]); else still.push(x);
+  }
+  return { left, missed: still, indexError: ix.err || "" };
+}
 async function labelsCheckRun(env, date, opts = {}) {
   const day = await labelsCall(env, "/day", { date });
   try { await labelsAddScSkus(env, day, date); } catch {}
@@ -7242,6 +7313,19 @@ async function labelsCheckRun(env, date, opts = {}) {
     for (const o of data.Items || []) sc.set(String(o.OrderSourceOrderID || "").trim(), o);
     for (const x of part) asked.add(x);
     labelsOrdPut(ordAdd, part, data.Items || []);
+  }
+  // Dec 14: Walmart numbers Sellercloud didn't give by Order Source Order ID (the label can carry the other Walmart number).
+  const wmLeft = new Set();
+  if (wmCo != null) {
+    const wmIds = [...new Set(todo.filter((p) => p.plat === "walmart").flatMap((p) => p.lines.map((l) => String(l.orderId || "").trim())).filter((x) => x && asked.has(x) && !sc.has(x)))];
+    if (wmIds.length) {
+      try {
+        const wr = await labelsWmResolve(env, wmCo, date, wmIds, sc, deadline - 4000);
+        for (const x of wr.left) { wmLeft.add(x); asked.delete(x); }
+      } catch (e) { console.log("walmart order lookup stopped: " + String(e?.message || e).slice(0, 200)); }
+      for (const x of wmIds) if (sc.has(x)) ordAdd[x] = labelsOrdEntry([sc.get(x)]);
+      if (wmLeft.size) partial = true;
+    }
   }
   // Dec 9: the orders just read also give each line its own product (Temu SKU ID and Sellercloud SKU).
   try {
@@ -7307,7 +7391,7 @@ async function labelsCheckRun(env, date, opts = {}) {
     // shipped skips it (nothing to mark). r.notInSc tells the two apart.
     if (orders.length === 1 && !o) r.notInSc = true;
     // Dec 14: Walmart orders do come into Sellercloud, so a Walmart label whose order isn't there is not good.
-    if (wm && orders.length === 1 && !o) other("order not found in Sellercloud");
+    if (wm && orders.length === 1 && !o) other("order " + orders[0] + " not found in Sellercloud (looked up as Order Source Order ID, in the Walmart company's orders of the last 7 days, and by Sellercloud search)");
     // Nov 27 (Shragy: mixed slips): one label for several orders still needs a packing slip that lists what goes in
     // that box, so the slip gets every order number and the items of each order Sellercloud has. Judging is unchanged.
     if (orders.length > 1) {
@@ -7324,10 +7408,13 @@ async function labelsCheckRun(env, date, opts = {}) {
         // number, already has a label: printing this one would ship it twice.
         if (wmCo == null) other("couldn't read the Walmart company from Sellercloud, try Check again");
         else if (Number(o.CompanyID) !== wmCo) other("not a Walmart order in Sellercloud");
-        if (!temuUnshipped(o.ShippingStatus)) other("already shipped in Sellercloud");
+        // Dec 14: an order shipped with this very label's tracking (a label bought through Walmart marks the order shipped)
+        // is good, shown as shipped; shipped with no tracking or another one is not good.
         const lt = autoshipNorm(r.tracking);
         const st = [o.TrackingNumber, ...(o.AllTrackingNumbers || [])].map(autoshipNorm).filter(Boolean);
+        const same = !!lt && st.includes(lt);
         if (st.some((x) => x !== lt)) other("Sellercloud already has a different tracking number for this order");
+        else if (!temuUnshipped(o.ShippingStatus)) { if (same) r.shipped = true; else other("already shipped in Sellercloud"); }
       } else if (Number(o.CompanyID) !== TEMUSHIP_COMPANY) other("not a Temu order in Sellercloud");
       // Nov 26 (Shragy): whether Sellercloud already shows the order shipped doesn't matter here, because Sellercloud
       // isn't connected to Temu. The check is about the box holding the right product and qty. An order already
