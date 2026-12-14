@@ -7199,6 +7199,19 @@ function labelsOrderItems(o) {
   }
   return [...m.values()];
 }
+// Dec 14 (Shragy: "Walmart does come in, so it should verify it in Sellercloud"; Woot orders don't come into
+// Sellercloud). Which check a batch gets, from its platform: "walmart" = the same Sellercloud check against the Walmart
+// company; "none" = Woot (either store), no Sellercloud check at all; "temu" = everything else, exactly as before.
+const labelsCheckPlat = (p) => { const n = String(p || "").trim().toLowerCase(); return /woot/.test(n) ? "none" : n === "walmart" ? "walmart" : "temu"; };
+let lWalmartCo = null;
+async function labelsWalmartCo(env) {
+  if (lWalmartCo && Date.now() - lWalmartCo.at < 6 * 3600e3) return lWalmartCo.id;
+  const want = (platformList(env).find((x) => x.key === "WALMART") || {}).company || "Walmart company";
+  const c = pickCompany(await companyList(env), want);
+  const id = c && c.companyId != null ? Number(c.companyId) : null;
+  if (id != null) lWalmartCo = { at: Date.now(), id };
+  return id;
+}
 async function labelsCheckRun(env, date, opts = {}) {
   const day = await labelsCall(env, "/day", { date });
   try { await labelsAddScSkus(env, day, date); } catch {}
@@ -7206,7 +7219,7 @@ async function labelsCheckRun(env, date, opts = {}) {
   const perOrder = new Map();
   for (const b of day.batches || []) {
     for (const [pkg, lines] of labelsPackages(b)) {
-      all.push({ batchId: b.batchId, pkg, lines, carrier: b.carrier || "" });
+      all.push({ batchId: b.batchId, pkg, lines, carrier: b.carrier || "", plat: labelsCheckPlat(b.platform) });
       for (const o of new Set(lines.map((l) => String(l.orderId || "").trim()).filter(Boolean))) perOrder.set(o, (perOrder.get(o) || 0) + 1);
     }
   }
@@ -7216,6 +7229,9 @@ async function labelsCheckRun(env, date, opts = {}) {
   if (opts.onlyNew) todo = todo.filter((p) => !stored[p.batchId + "|" + p.pkg]);
   if (opts.multi) todo = todo.filter((p) => p.lines.length > 1 || ((stored[p.batchId + "|" + p.pkg] || {}).items || []).length > 1);
   if (opts.title) todo = todo.filter((p) => !p.lines.some((l) => labelsTitle(l.sku) !== labelsTitle(p.lines[0]?.sku)) && String(p.lines[0]?.productName || p.lines[0]?.sku || "").toLowerCase().includes(opts.title.toLowerCase()));
+  todo = todo.filter((p) => p.plat !== "none"); // Woot: not in Sellercloud, so never checked there
+  let wmCo = null;
+  if (todo.some((p) => p.plat === "walmart")) { try { wmCo = await labelsWalmartCo(env); } catch { wmCo = null; } }
   const ids = [...new Set(todo.flatMap((p) => p.lines.map((l) => String(l.orderId || "").trim())).filter(Boolean))];
   const sc = new Map(); const asked = new Set(); let partial = false;
   const ordAdd = {};
@@ -7254,12 +7270,13 @@ async function labelsCheckRun(env, date, opts = {}) {
   };
   const titleOf = (p) => String(p.lines[0]?.productName || p.lines[0]?.sku || "");
   const majority = new Map();
+  const majKey = (p, t) => (p.plat === "walmart" ? "walmart|" + t : t);
   for (const p of todo) {
     const o = sc.get(String(p.lines[0]?.orderId || "").trim());
     if (!o) continue;
     const it = itemsOf(o);
     if (it.length !== 1) continue;
-    const t = labelsTitle(titleOf(p));
+    const t = majKey(p, labelsTitle(titleOf(p)));
     const m = majority.get(t) || new Map();
     m.set(it[0].sku, (m.get(it[0].sku) || 0) + 1);
     majority.set(t, m);
@@ -7277,15 +7294,20 @@ async function labelsCheckRun(env, date, opts = {}) {
       labelQty, tracking: String(p.lines.find((l) => autoshipNorm(l.tracking))?.tracking || "").trim(), carrier: autoshipCarrier(p.lines[0]?.carrier || p.carrier), service: String(p.lines[0]?.service || "").slice(0, 60),
       good: false, kind: "", shipped: false, reasons: [], items: [], scId: null, at };
     const other = (t) => { r.reasons.push(t); r.kind = "other"; };
+    const wm = p.plat === "walmart";
+    if (wm) r.checkAs = "walmart";
+    const PL = wm ? "Walmart" : "Temu";
     // Dec 1 (Shragy: "it should run every single order before finishing"): a package whose orders weren't all asked
     // before time ran out is handed back as unchecked (one label for several orders included), never judged half read.
     if (orders.length && orders.some((x) => !asked.has(x))) { unchecked.push(id); continue; }
-    if (!orders.length) other("no Temu order number on this label");
+    if (!orders.length) other("no " + PL + " order number on this label");
     else if (orders.length > 1) other("one label for " + orders.length + " orders");
     const o = orders.length === 1 ? sc.get(orders[0]) : null;
     // Nov 26 (Shragy): an order Sellercloud doesn't have yet is not a bad label; it prints normally and auto mark
     // shipped skips it (nothing to mark). r.notInSc tells the two apart.
     if (orders.length === 1 && !o) r.notInSc = true;
+    // Dec 14: Walmart orders do come into Sellercloud, so a Walmart label whose order isn't there is not good.
+    if (wm && orders.length === 1 && !o) other("order not found in Sellercloud");
     // Nov 27 (Shragy: mixed slips): one label for several orders still needs a packing slip that lists what goes in
     // that box, so the slip gets every order number and the items of each order Sellercloud has. Judging is unchanged.
     if (orders.length > 1) {
@@ -7297,11 +7319,20 @@ async function labelsCheckRun(env, date, opts = {}) {
     if (o) {
       r.scId = o.ID;
       r.items = itemsOf(o);
-      if (Number(o.CompanyID) !== TEMUSHIP_COMPANY) other("not a Temu order in Sellercloud");
+      if (wm) {
+        // Dec 14: Sellercloud is linked to Walmart, so an order Sellercloud shows shipped, or holding another tracking
+        // number, already has a label: printing this one would ship it twice.
+        if (wmCo == null) other("couldn't read the Walmart company from Sellercloud, try Check again");
+        else if (Number(o.CompanyID) !== wmCo) other("not a Walmart order in Sellercloud");
+        if (!temuUnshipped(o.ShippingStatus)) other("already shipped in Sellercloud");
+        const lt = autoshipNorm(r.tracking);
+        const st = [o.TrackingNumber, ...(o.AllTrackingNumbers || [])].map(autoshipNorm).filter(Boolean);
+        if (st.some((x) => x !== lt)) other("Sellercloud already has a different tracking number for this order");
+      } else if (Number(o.CompanyID) !== TEMUSHIP_COMPANY) other("not a Temu order in Sellercloud");
       // Nov 26 (Shragy): whether Sellercloud already shows the order shipped doesn't matter here, because Sellercloud
       // isn't connected to Temu. The check is about the box holding the right product and qty. An order already
       // shipped in Sellercloud is still good when its product and qty match; auto mark shipped just leaves it alone.
-      if (!temuUnshipped(o.ShippingStatus)) r.shipped = true;
+      if (!wm && !temuUnshipped(o.ShippingStatus)) r.shipped = true;
       if (o.StatusCode === -1 || /cancel/i.test(String(o.StatusCode))) other("the order is cancelled in Sellercloud");
       if ((perOrder.get(orders[0]) || 0) > 1) other("this order has " + perOrder.get(orders[0]) + " labels today");
       if (r.items.length > 1) {
@@ -7332,14 +7363,14 @@ async function labelsCheckRun(env, date, opts = {}) {
             else if (r.labelSku) ok = r.labelSku === it.sku;
             else if (lOverlap(title, it.name) >= 0.7) ok = true;
             else {
-              const m = [...(majority.get(labelsTitle(title)) || new Map())].sort((a, b) => b[1] - a[1])[0];
+              const m = [...(majority.get(majKey(p, labelsTitle(title))) || new Map())].sort((a, b) => b[1] - a[1])[0];
               ok = !!m && m[0] === it.sku && m[1] >= 2;
             }
           }
           if (!ok) {
             r.reasons.push(lSpanish(it.name)
               ? `check product: the label is for "${lShort(title)}" but Sellercloud has ${it.sku} (Temu gave the order name in Spanish, so it could not be compared)`
-              : `wrong product: the label is for "${lShort(title)}" but the Temu order is for "${lShort(it.name)}" (${it.sku})`);
+              : `wrong product: the label is for "${lShort(title)}" but the ${PL} order is for "${lShort(it.name)}" (${it.sku})`);
             if (!r.kind) r.kind = "wrong";
           }
           if (it.qty !== labelQty) {
@@ -7431,6 +7462,8 @@ async function autoshipPlan(env, pkgs) {
       const id = p.batchId + "|" + p.pkg;
       const r = got.get(id);
       if (!r) { out.push(later.has(id) ? { ...p, skip: "not checked yet", retry: true } : { ...p, skip: found.has(id) ? "not checked" : "label not found in the day's file" }); continue; }
+      // Dec 14: auto mark shipped stays Temu only; a Walmart label's check never ships anything in Sellercloud.
+      if (r.checkAs === "walmart") { out.push({ ...p, po: r.po, skip: "Walmart label: the Hub doesn't mark Walmart orders shipped" }); continue; }
       if (r.shipped) { out.push({ ...p, po: r.po, skip: "already shipped in Sellercloud" }); continue; }
       if (r.good && !r.scId) { out.push({ ...p, po: r.po, skip: "order not in Sellercloud" }); continue; }
       // A wrong-product or mixed label that was set aside is printed from Needs fixing with a packing slip built from
