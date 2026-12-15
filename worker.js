@@ -5177,6 +5177,8 @@ async function createFinalProduct(env, body) {
   const companies = await companyList(env);
   const co = /^\d+$/.test(want) ? companies.find((c) => String(c.companyId) === want) : (companies.find((c) => normCo(c.company) === normCo(want)) || null);
   if (!co) return { status: 400, created: false, error: `No Sellercloud company named "${want}". Nothing was created.`, companies: companies.map((c) => c.company) };
+  // Dec 15 (Shragy: "you cannot create any new final sku under LG deals only the others").
+  if (/lg\s*deals/i.test(String(co.company || ""))) return { status: 403, created: false, error: "New final SKUs can't be created under LG Deals. Nothing was created." };
 
   // Product type: copied from the source product (as for the 0.1 products); or given.
   let type = String(body.productType || "").trim();
