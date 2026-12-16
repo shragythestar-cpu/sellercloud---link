@@ -5724,7 +5724,16 @@ function labelsApplyOrders(day, map, vars = {}) {
       if (distinct.size === 1) it = e.i[0];
       else {
         const hit = [...distinct.values()].filter((x) => x[3] && nt && (x[3] === nt || x[3].startsWith(nt.slice(0, 70)) || nt.startsWith(x[3].slice(0, 70))));
-        if (hit.length === 1) it = hit[0]; else pend = "unclear";
+        if (hit.length === 1) it = hit[0];
+        else {
+          // Dec 16 (Shragy: "just match it to the sku"): the order's names didn't match the label title. The one item of
+          // the order whose Temu SKU ID or Sellercloud SKU is already known for this title is the label's product.
+          const v = { ...(vars[t] || {}), ...(seen[t] || {}) };
+          const kSku = new Set(Object.values(v).filter(lRealSku));
+          const byKnown = [...distinct.values()].filter((x) => (x[0] && x[0] in v) || kSku.has(x[1]));
+          const one = new Set(byKnown.map((x) => x[1]));
+          if (byKnown.length && one.size === 1) it = byKnown[0]; else pend = "unclear";
+        }
       }
     } else if (e && Array.isArray(e.i)) pend = "unclear";
     else if (e && e.x) pend = "nosc";
@@ -5736,12 +5745,18 @@ function labelsApplyOrders(day, map, vars = {}) {
       continue;
     }
     if (it) pend = "unclear";
-    if (pend === "nosc") {
+    if (pend === "nosc" || pend === "unread") {
       // Nov 26 (Shragy): an order Sellercloud doesn't have prints normally. Its product is the title's only known variant;
       // a title known to have more than one variant can't be told apart, so it waits.
+      // Dec 16 (Shragy: "everything has a sku so whats the issue" / "just match it to the sku"): a title whose known
+      // variants (Temu SKU IDs seen on earlier orders) all go to ONE Sellercloud SKU is that SKU, also while the order
+      // isn't read yet. Only a title seen with two or more different Sellercloud SKUs (like 9 oz and 18 oz) still waits.
       const v = { ...(vars[t] || {}), ...(seen[t] || {}) };
       const ks = Object.keys(v);
-      if (ks.length <= 1) { l.temuSku = ks[0] || ""; l.scSku = ks.length && lRealSku(v[ks[0]]) ? v[ks[0]] : l.tSku; l.skuBy = "title"; l.pend = ""; st.title++; continue; }
+      const skus = [...new Set(Object.values(v).filter(lRealSku))];
+      const allReal = ks.every((k) => lRealSku(v[k]));
+      if (pend === "nosc" && ks.length <= 1) { l.temuSku = ks[0] || ""; l.scSku = ks.length && lRealSku(v[ks[0]]) ? v[ks[0]] : l.tSku; l.skuBy = "title"; l.pend = ""; st.title++; continue; }
+      if (ks.length && allReal && skus.length === 1) { l.temuSku = ks.length === 1 ? ks[0] : ""; l.scSku = skus[0]; l.skuBy = "title"; l.pend = ""; st.title++; continue; }
     }
     l.temuSku = ""; l.scSku = null; l.skuBy = ""; l.pend = pend; st[pend]++;
   }
@@ -5857,7 +5872,9 @@ function labelsSlimDay(day) {
       if (wait) {
         const name = rest.productName || rest.sku || "";
         rest.scSku = "WAIT " + lNormTitle(name).slice(0, 60);
-        rest.productName = "Waiting for its exact size, press Check first: " + name;
+        // Dec 16: the row says why it waits.
+        const why = rest.pend === "unread" ? "order not read from Sellercloud yet" : rest.pend === "nosc" ? "order not in Sellercloud, and this title has more than one size" : rest.pend === "unclear" ? "order has several products and none matches this title" : "exact size not known";
+        rest.productName = `Waiting (${why}), press Check first: ` + name;
       } else if (!rest.scSku && rest.temuSku) {
         // The order's product has no Sellercloud SKU: its own row per Temu SKU ID, never the title's.
         rest.scSku = "TEMU ID " + rest.temuSku;
