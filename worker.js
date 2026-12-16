@@ -2144,6 +2144,71 @@ const whText = (list) => list.map((w) => `${w.name || "warehouse " + w.id}: phys
 // Dec 9, Shragy ("Empty FBA Interim too"): a final's first recipe also takes FBA Interim to 0, same as FBA and WFS.
 const INTERIM_IDS = new Set(["3177"]);
 const isSwapZeroWh = (env, w) => isMarketWh(env, w) || INTERIM_IDS.has(String(w.id)) || String(w.name || "").trim().toLowerCase() === "fba interim warehouse";
+// Dec 16 (Shragy, after a swap stopped on "physical 296, available 8" in Skustack Warehouse: "as explained a few million
+// times you need to take care of it"; his Dec 3 rule: "if it has inventory then empty if needed and then put back").
+// A recipe swap on a final with stock ONLY in Skustack Warehouse (besides FBA, FBA Interim, WFS): its Skustack bins are
+// saved in a record, taken to 0, the swap is sent, and exactly that stock goes back into the same bins as soon as the
+// swap is done or stops (settleSwapOut, after every setup call; Produce refuses while it's out). Units never leave
+// their bins for good. Stock in any other warehouse still stops the run, as before. null = nothing done here.
+async function swapTakeOut(env, kit, other, body, state, reply, plan, tag) {
+  const sk = String(assembleWarehouse(env));
+  if (!other.every((w) => String(w.id) === sk)) return null;
+  const out = await recGet("swapsk", kit, body);
+  if (out && Array.isArray(out.bins)) {
+    // Already taken out: Sellercloud can show the warehouse total late.
+    if (Date.now() - (out.at || 0) < ZERO_WAIT_MS)
+      return reply({ saved: false, continue: true, message: `Took ${kit} out of ${out.bins.map((b) => "bin " + b.bin).join(", ")} to swap its recipe. Waiting for Sellercloud to show it at 0.`, plan });
+    return null; // settleSwapOut puts it back after this call's stop
+  }
+  const bins = (await productBins(env, kit)).bins.filter((b) => b.qty !== 0).map((b) => ({ bin: b.bin, qty: b.qty }));
+  const phys = other.reduce((t, w) => t + (w.physical > 0 ? w.physical : 0), 0);
+  const total = bins.reduce((t, b) => t + b.qty, 0);
+  if (!bins.length || bins.some((b) => b.qty < 0) || total !== phys)
+    return reply({ saved: false, error: `${kit} has stock in ${whText(other)}, but its Skustack bins add up to ${total}, not ${phys}, so I didn't take it out to swap its recipe. Check its bins in Sellercloud, then press Assemble again. Nothing was broken down or assembled.`, plan });
+  await recSet("swapsk", kit, { bins, at: Date.now(), phase: "out" }, state);
+  for (const b of bins) {
+    const a = await adjustBinBy(env, kit, b.bin, -b.qty, `Taken out to swap ${kit}'s recipe; put back right after (${tag})`);
+    if (!a.ok) {
+      const back = await putBackChecked(env, kit, bins, `Put back after a failed take-out of ${kit} (${tag})`);
+      if (back.failed.length)
+        return reply({ saved: false, critical: true, error: `IMPORTANT: taking ${kit} out of its bins to swap its recipe failed part way and it isn't back in full. Put back by hand: ${back.failed.map((f) => `bin ${f.bin} should have ${f.qty}, shows ${f.now}`).join(", ")}.`, plan });
+      await recDel("swapsk", kit, state);
+      return reply({ saved: false, error: `Couldn't take ${kit} out of bin ${b.bin} to swap its recipe${a.error ? ": " + a.error : ""}. Its stock is back. Nothing was broken down or assembled.`, plan });
+    }
+  }
+  return reply({ saved: false, continue: true, message: `Took ${total} ${kit} out of ${bins.map((b) => `bin ${b.bin} (${b.qty})`).join(", ")} to swap its recipe. They go back right after.`, plan });
+}
+// The swap import for a final that was taken out is on its way: its stock goes back once the import stops waiting.
+async function swapOutSent(kit, body, state) {
+  const out = await recGet("swapsk", kit, body);
+  if (out && Array.isArray(out.bins)) await recSet("swapsk", kit, { ...out, phase: "sent" }, state);
+}
+// After every setup call: a final taken out for a swap goes back once its swap import is no longer waiting (done or
+// stopped), or at once when the call stopped before the import was sent. Returns the call's result, with a line added.
+async function settleSwapOut(env, body, r, thrown) {
+  const kit = String(body?.final || "").trim();
+  if (!kit) return r;
+  const out = await recGet("swapsk", kit, { state: r?.state || body?.state });
+  if (!out || !Array.isArray(out.bins)) return r;
+  const stopped = thrown || !(r?.continue || r?.saved || r?.pending);
+  const waiting = await recGet("kitjob", kit, { state: r?.state || body?.state });
+  if (!stopped && (out.phase !== "sent" || waiting)) return r;
+  const state = {};
+  const back = await putBackChecked(env, kit, out.bins, `Put back after swapping ${kit}'s recipe (monday item ${String(body?.itemId || "?").slice(0, 40)})`);
+  const total = out.bins.reduce((t, b) => t + b.qty, 0);
+  const where = out.bins.map((b) => "bin " + b.bin).join(", ");
+  if (back.failed.length) {
+    const msg = `IMPORTANT: ${kit} was taken out of ${where} to swap its recipe and isn't back in full. Put back by hand: ${back.failed.map((f) => `bin ${f.bin} should have ${f.qty}, shows ${f.now}`).join(", ")}.`;
+    return { ...(r || {}), saved: false, continue: false, critical: true, error: msg, state: mergeState(r?.state || body?.state, state) };
+  }
+  await recDel("swapsk", kit, state);
+  const line = `Put the ${total} ${kit} back in ${where}.`;
+  const merged = mergeState(r?.state || body?.state, state);
+  if (thrown) return { saved: false, error: `${thrown} ${line}`, state: merged };
+  if (r.error) return { ...r, error: `${r.error} ${line}`, state: merged };
+  // Swap done: one more call goes on with the setup (or Produce) now that the stock is back.
+  return { ...r, message: [r.message, line].filter(Boolean).join(" "), state: merged };
+}
 async function emptyFinalForKit(env, kit, body, state, reply, plan, tag, swap = false) {
   const zk = swap ? "swapzero" : "finalzero";
   const why = swap ? "before its recipe is swapped" : "before it can get its recipe";
@@ -2158,6 +2223,7 @@ async function emptyFinalForKit(env, kit, body, state, reply, plan, tag, swap = 
   const other = rows.filter((w) => !isZeroWh(w));
   const market = rows.filter((w) => isZeroWh(w));
   const rec = await recGet(zk, kit, body);
+  if (swap && other.length) { const o = await swapTakeOut(env, kit, other, body, state, reply, plan, tag); if (o) return o; }
   if (other.length)
     return reply({ saved: false, error: `${kit}${swap ? "" : " isn't a kit yet and"} has stock in ${whText(other)}. Sellercloud needs it at 0 ${why}. I only empty FBA, FBA Interim and WFS (they refill on their own), so move this stock first, then press Run again. Nothing was broken down or assembled.`, plan });
   if (!market.length) { if (rec) await recDel(zk, kit, state); return null; }
@@ -3060,6 +3126,7 @@ async function mixSetupStep(env, body) {
       const z = await emptyFinalForKit(env, kit, body, state, reply, plan, tag, true); if (z) return z;
       const sentS = await sendKitRows(env, fk.want.parts.map((w) => ({ kit, part: w.sku, perKit: w.perKit })), true);
       if (sentS.error) return reply({ saved: false, error: `Swapping ${kit}'s recipe: ${sentS.error} Nothing was broken down or assembled.`, plan });
+      await swapOutSent(kit, body, state);
       await recSet("kitjob", kit, { jobId: sentS.jobId, at: Date.now(), parts: fk.want.parts, overwrite: true, swap: true }, state);
       return reply({ saved: false, continue: true, message: `Sent ${kit}'s new recipe to Sellercloud (${fk.summary.replace(/^Swap kit recipe /, "").replace(/\.$/, "")}). Waiting for it to show.`, plan });
     }
@@ -3085,6 +3152,8 @@ async function mixProduce(env, body) {
   const skus = listParam(body.sources);
   for (const sku of skus) if (await durable.match(lockKey("zeroed", sku)))
     return { done: false, status: "failed", message: `${sku} was emptied for its kit setup and not put back yet. Press Run on the setup again first.` };
+  if (body.final && (await durable.match(lockKey("swapsk", String(body.final).trim()))))
+    return { done: false, status: "failed", message: `${String(body.final).trim()} was taken out of its bins to swap its recipe and isn't back yet. Press Assemble again first.` };
   const itemId = String(body.itemId || "").trim();
   if (!itemId) throw new HttpError(400, "itemId (the monday item) is needed so a production only runs once.");
   const fromBin = await realBin(env, binName(body.fromBin), "From"), toBin = await realBin(env, binName(body.toBin), "To");
@@ -3807,7 +3876,17 @@ async function setupProduction(env, body) {
   const key = String(body.final || body.source || "").trim();
   if (key && (await isLocked("setupcall", key))) return { saved: false, continue: true, message: "Still working on the last step.", state: body.state || {} };
   if (key) await lock("setupcall", key, 60);
-  try { return isMix(body) ? await mixSetupStep(env, await withMixRun(body)) : await setupStep(env, await withRunPer(body)); } finally { if (key) await unlock("setupcall", key); }
+  try {
+    let r;
+    try { r = isMix(body) ? await mixSetupStep(env, await withMixRun(body)) : await setupStep(env, await withRunPer(body)); }
+    catch (e) {
+      // A swap's stock that was taken out goes back even when the call broke; then the error goes on as before.
+      const s2 = await settleSwapOut(env, body, null, e.message || String(e)).catch(() => null);
+      if (s2 && s2.error) { const e2 = new HttpError(e.status || 502, s2.error); if (e.busy) e2.busy = e.busy; throw e2; }
+      throw e;
+    }
+    return await settleSwapOut(env, body, r, null);
+  } finally { if (key) await unlock("setupcall", key); }
 }
 async function setupStep(env, body) {
   if (!assembleOn(env)) throw new HttpError(403, "Sellercloud writes are switched off. They turn on once ASSEMBLE_ENABLED is set to yes.");
@@ -3907,6 +3986,7 @@ async function setupStep(env, body) {
     const z = await emptyFinalForKit(env, r.kit, body, state, reply, plan, tag, true); if (z) return z;
     const sentS = await sendKit(env, { kit: r.kit, part: r.part, perKit: r.perKit }, true);
     if (sentS.error) return reply({ saved: false, error: `Swapping ${r.kit}'s recipe: ${sentS.error} Nothing was broken down or assembled.`, plan });
+    await swapOutSent(r.kit, body, state);
     await recSet("kitjob", r.kit, { jobId: sentS.jobId, at: Date.now(), part: r.part, perKit: r.perKit, overwrite: true, swap: true }, state);
     return reply({ saved: false, continue: true, message: `Sent ${r.kit}'s new recipe to Sellercloud (${swapText(r.swap.from)} → ${r.perKit} ${r.part} per kit). Waiting for it to show.`, plan });
   }
@@ -4167,6 +4247,8 @@ async function produceProduction(env, body) {
   if (!outs) await splitGuard(body.itemId);
   if (body.source && (await durable.match(lockKey("zeroed", String(body.source).trim()))))
     return { done: false, status: "failed", message: `${String(body.source).trim()} was emptied for its kit setup and not put back yet. Press Run on the setup again first.` };
+  if (body.final && (await durable.match(lockKey("swapsk", String(body.final).trim()))))
+    return { done: false, status: "failed", message: `${String(body.final).trim()} was taken out of its bins to swap its recipe and isn't back yet. Press Assemble again first.` };
   const itemId = String(body.itemId || "").trim();
   if (!itemId) throw new HttpError(400, "itemId (the monday item) is needed so a production only runs once.");
   // Both bins must exist before anything moves (checked again inside the assemble).
