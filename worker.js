@@ -7718,7 +7718,11 @@ const AUTOSHIP_TICK_MAX = 60;
 const autoshipNorm = (t) => String(t || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
 async function autoshipState(env) { return (env.TOKEN_KV && (await env.TOKEN_KV.get(AUTOSHIP_STATE, "json"))) || { on: false, shipped: 0, skipped: [], failed: [], log: [] }; }
 async function autoshipSave(env, st) { if (env.TOKEN_KV) await env.TOKEN_KV.put(AUTOSHIP_STATE, JSON.stringify(st)); }
+// Dec 16, Shragy: "please stop it for now". Auto mark shipped is OFF in code, whatever the KV switch says: printing queues
+// nothing, the timer ships nothing and empties anything already queued (count kept in labels:autoship:dropped).
+const AUTOSHIP_STOPPED = true;
 async function autoshipEnqueue(env, items, by) {
+  if (AUTOSHIP_STOPPED) return;
   const st = await autoshipState(env);
   if (!st.on || !env.TOKEN_KV) return;
   const q = (await env.TOKEN_KV.get(AUTOSHIP_QUEUE, "json")) || [];
@@ -7771,6 +7775,16 @@ async function autoshipShip(env, x) {
   return { ...x, ok: !!r.ok && !!after && !temuUnshipped(after.shippingStatus), status: r.status, said: r.said, after };
 }
 async function autoshipTick(env) {
+  if (AUTOSHIP_STOPPED) {
+    if (!env.TOKEN_KV) return;
+    const q = (await env.TOKEN_KV.get(AUTOSHIP_QUEUE, "json")) || [];
+    if (q.length) {
+      const prev = (await env.TOKEN_KV.get(AUTOSHIP_QUEUE + ":dropped", "json")) || [];
+      await env.TOKEN_KV.put(AUTOSHIP_QUEUE + ":dropped", JSON.stringify([...prev, ...q].slice(-5000)));
+      await env.TOKEN_KV.delete(AUTOSHIP_QUEUE);
+    }
+    return;
+  }
   const st = await autoshipState(env);
   if (!st.on || !env.TOKEN_KV) return;
   const q = (await env.TOKEN_KV.get(AUTOSHIP_QUEUE, "json")) || [];
@@ -7800,9 +7814,10 @@ async function autoshipRoute(env, url) {
   if (api === "status") {
     const st = await autoshipState(env);
     const q = (env.TOKEN_KV && (await env.TOKEN_KV.get(AUTOSHIP_QUEUE, "json"))) || [];
-    return Response.json({ ...st, queued: q.length });
+    const dropped = (env.TOKEN_KV && (await env.TOKEN_KV.get(AUTOSHIP_QUEUE + ":dropped", "json"))) || [];
+    return Response.json({ ...st, queued: q.length, stoppedInCode: AUTOSHIP_STOPPED, dropped: dropped.length });
   }
-  if (api === "on" || api === "off") { const st = await autoshipState(env); st.on = api === "on"; await autoshipSave(env, st); return Response.json(st); }
+  if (api === "on" || api === "off") { const st = await autoshipState(env); st.on = api === "on" && !AUTOSHIP_STOPPED; await autoshipSave(env, st); return Response.json({ ...st, stoppedInCode: AUTOSHIP_STOPPED }); }
   if (api === "preview" || api === "ship1") {
     const po = (url.searchParams.get("po") || "").trim();
     const date = (url.searchParams.get("date") || "").trim();
