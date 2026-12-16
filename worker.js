@@ -2884,8 +2884,9 @@ async function mixAsIsProduce(env, body, itemId, fromBin, toBin) {
     if (!asm.done) return { done: false, continue: !!asm.continue, status: asm.status, message: asm.message, assemble: asm };
   }
   const recipe = run.parts.map((pt) => `${pt.perKit} ${pt.sku}`).join(" + ");
+  const restored = await restoreAll(env, [plan.final.sku], `monday item ${itemId}`);
   return { done: true, status: "assembled", parts: run.parts,
-    message: `${indNote ? indNote + " " : ""}Assembled ${run.produced} × ${plan.final.sku} from bin ${fromBin} to bin ${toBin}: ${recipe} per kit (as is). Pieces left stay in bin ${fromBin}.` };
+    message: `${indNote ? indNote + " " : ""}Assembled ${run.produced} × ${plan.final.sku} from bin ${fromBin} to bin ${toBin}: ${recipe} per kit (as is). Pieces left stay in bin ${fromBin}.${restored}` };
 }
 
 async function mixPlan(env, q) {
@@ -3234,9 +3235,11 @@ async function mixProduce(env, body) {
       if (inBin - base.qty < need)
         return { done: false, continue: true, status: "waiting for parts", message: `Waiting for Sellercloud to show this run's ${pt.sku} units in bin ${bBin} (shows ${Math.max(0, inBin - base.qty)} of ${need}).`, breakdowns };
     }
+    const ind = await ensureIndependent(env, plan.final.sku, `monday item ${itemId}`);
+    if (!ind.ok) return { done: false, status: ind.critical ? "kit not put back" : "kit not independent", message: ind.error, breakdowns };
     const asm = await assembleKit(env, { sku: plan.final.sku, qty: run.produced, itemId, fromBin: bBin, toBin,
       expectParts: run.parts.map((pt) => ({ sku: pt.sku, perKit: pt.perKit })) });
-    if (!asm.done) return { done: false, continue: !!asm.continue, status: asm.status, message: asm.message, assemble: asm, breakdowns };
+    if (!asm.done) return { done: false, continue: !!asm.continue, status: asm.status, message: (ind.changed ? ind.changed + " " : "") + asm.message, assemble: asm, breakdowns };
   }
   // 3. Each 0.1 product's leftover: only this run's, out of the 0.1 bin.
   const removed = [];
@@ -3269,9 +3272,10 @@ async function mixProduce(env, body) {
       message: before === after ? `Assembled, but the ${pt.leftover} leftover ${pt.sku} weren't removed. ${err || ""}`.trim()
         : `Assembled, but bin ${bBin} went from ${before} to ${after} for ${pt.sku} instead of down by ${pt.leftover}. Check Sellercloud.`, removed };
   }
+  const restored = await restoreAll(env, [plan.final.sku], `monday item ${itemId}`);
   return { done: true, status: "assembled",
     message: `Assembled ${run.produced} × ${plan.final.sku} from bin ${bBin} to bin ${toBin}: ${run.parts.map((pt) => `${pt.perKit} ${pt.sku}`).join(" + ")} per kit.` +
-      (removed.length ? ` Removed this run's leftover ${removed.map((r) => `${r.qty} ${r.sku}`).join(", ")} from bin ${bBin}.` : ""),
+      (removed.length ? ` Removed this run's leftover ${removed.map((r) => `${r.qty} ${r.sku}`).join(", ")} from bin ${bBin}.` : "") + restored,
     breakdowns, removed, parts: run.parts };
 }
 
@@ -3777,7 +3781,8 @@ async function disassembleCheck(env, runId, waitMs = 0) {
   while (!movedOf(after) && Date.now() < until && !timeUp()) { await sleep(4000); after = await read(); }
   rec.after = after; rec.checkedAt = Date.now();
   if (movedOf(after)) {
-    rec.state = "done"; rec.message = `Broke down ${rec.qty} × ${rec.sku} from bin ${rec.fromBin} into ${rec.parts.map((p) => `${p.perKit * rec.qty} × ${p.sku}`).join(", ")} in bin ${rec.toBin}.`;
+    rec.state = "done"; rec.message = `Broke down ${rec.qty} × ${rec.sku} from bin ${rec.fromBin} into ${rec.parts.map((p) => `${p.perKit * rec.qty} × ${p.sku}`).join(", ")} in bin ${rec.toBin}.` +
+      (await restoreAll(env, [rec.sku], `disassemble ${runId}`));
   } else if (rec.error && nothingOf(after) && Date.now() - rec.sentAt > 60_000) {
     rec.state = "failed"; rec.message = `Sellercloud didn't break down ${rec.sku}. It said: ${rec.error}`;
   } else {
@@ -4150,28 +4155,36 @@ async function swapFinish(env, kit, want, job, state, tag) {
 // web Kit tab's own Save (General.InventoryDependentOption: 0 Independent, 1 Main Component, 2 All Components;
 // developer.sellercloud.com "Inventory Dependant Option Type"). Every other field is sent back as loaded. If it won't
 // switch while it has stock in Skustack bins: the bins are saved in a record first, emptied, the kit is switched, and
-// exactly that stock is put back (an interrupted try is put back on the next call). { ok, changed? } or { error, critical? }.
+// exactly that stock is put back (an interrupted try is put back on the next call).
+// Dec 16 (Shragy: "whenever you cant make a kit because its a all component change it to independent and after the kit
+// change it back to all component"): the option it had is saved ("depback") before the switch, and once the run is
+// done restoreDependency() switches it back the same way. If Sellercloud won't take the stock back while it's All
+// Components, it's switched to Independent again and the stock put back, so nothing is ever lost.
 const KIT_INDEPENDENT = 0;
-const DEP_NAMES = { 1: "Main Component", 2: "All Components" };
-async function ensureIndependent(env, kit, tag) {
+const DEP_NAMES = { 0: "Independent", 1: "Main Component", 2: "All Components" };
+async function setKitDependency(env, kit, target, tag, before) {
+  const toName = DEP_NAMES[target] || `dependency option ${target}`;
+  const toInd = target === KIT_INDEPENDENT;
+  const stopped = toInd ? "so I didn't assemble it" : `so it stays Independent`;
   const putBackRec = async () => {
     const rec = await readRec("indzero", kit);
     if (!rec || !Array.isArray(rec.bins)) return null;
-    const back = await putBackChecked(env, kit, rec.bins, `Put back after changing ${kit} to an Independent kit (${tag})`);
+    const back = await putBackChecked(env, kit, rec.bins, `Put back after changing ${kit}'s inventory dependency (${tag})`);
     if (!back.failed.length) await durable.delete(lockKey("indzero", kit)).catch(() => {});
     return back;
   };
   const show = (f) => f.map((x) => `bin ${x.bin} should have ${x.qty}, shows ${x.now}`).join(", ");
   const earlier = await putBackRec();
-  if (earlier?.failed.length) return { critical: true, error: `IMPORTANT: ${kit} was emptied by an earlier try to change it to Independent and isn't back in full. Put back by hand: ${show(earlier.failed)}.` };
+  if (earlier?.failed.length) return { critical: true, error: `IMPORTANT: ${kit} was emptied by an earlier try to change its inventory dependency and isn't back in full. Put back by hand: ${show(earlier.failed)}.` };
   const load = async () => { const dto = await kitToolLoad(env, kit); return { dto, opt: Number(dto?.General?.InventoryDependentOption) }; };
   const first = await load();
-  if (first.opt === KIT_INDEPENDENT) return { ok: true };
-  if (!Number.isFinite(first.opt) || !first.dto.General) return { error: `Couldn't read ${kit}'s inventory dependency from its Kit tab, so I didn't assemble it.` };
+  if (first.opt === target) return { ok: true };
+  if (!Number.isFinite(first.opt) || !first.dto.General) return { error: `Couldn't read ${kit}'s inventory dependency from its Kit tab, ${stopped}.` };
   if (first.dto.IsPinCodeRequiredForChangeInventoryDependencyOption)
-    return { error: `Sellercloud asks for a PIN to change ${kit} to Independent. Change "Inventory Dependency On" to Independent in its Kit tab, then try again.` };
+    return { error: `Sellercloud asks for a PIN to change ${kit} to ${toName}. Change "Inventory Dependency On" to ${toName} in its Kit tab${toInd ? ", then try again" : ""}.` };
   const was = DEP_NAMES[first.opt] || `dependency option ${first.opt}`;
-  const trySave = async () => {
+  if (before) await before(first.opt);
+  const trySave = async (want) => {
     const { dto } = await load();
     if (!("KitAssemblies" in dto)) {
       try {
@@ -4180,38 +4193,71 @@ async function ensureIndependent(env, kit, tag) {
         if (list) dto.KitAssemblies = list;
       } catch {}
     }
-    dto.General.InventoryDependentOption = KIT_INDEPENDENT;
+    dto.General.InventoryDependentOption = want;
     let saved = null, said = null;
     try { saved = await kitTool(env, "Save", { ToolParameters: { Id: kit }, Dto: dto }); } catch (e) { said = e.message || String(e); }
     if (saved?.Success === false) said = kitToolSaid(saved) || "no reason given";
     for (let i = 0; i < 5; i++) {
       if (i) await sleep(2000);
-      if ((await load()).opt === KIT_INDEPENDENT) return { ok: true };
+      if ((await load()).opt === want) return { ok: true };
       if (said) break;
     }
     return { said: said || kitToolSaid(saved) || "it still reads the same after saving" };
   };
-  let r = await trySave();
-  if (r.ok) return { ok: true, changed: `Changed ${kit} from ${was} to Independent so it can be assembled.` };
+  const why = toInd ? " so it can be assembled" : " now that the kit is done";
+  let r = await trySave(target);
+  if (r.ok) return { ok: true, from: first.opt, changed: `Changed ${kit} from ${was} to ${toName}${why}.` };
   // It has stock: empty its Skustack bins, switch it, put exactly that back.
   const bins = (await productBins(env, kit)).bins.filter((b) => b.qty !== 0).map((b) => ({ bin: b.bin, qty: b.qty }));
   if (!bins.length || bins.some((b) => b.qty < 0))
-    return { error: `Sellercloud didn't change ${kit} from ${was} to Independent (${String(r.said).slice(0, 200)}), so I didn't assemble it.${bins.length ? "" : " It has no stock in Skustack bins to take out first."} Change it in its Kit tab, then try again.` };
+    return { error: `Sellercloud didn't change ${kit} from ${was} to ${toName} (${String(r.said).slice(0, 200)}), ${stopped}.${bins.length ? "" : " It has no stock in Skustack bins to take out first."}${toInd ? " Change it in its Kit tab, then try again." : ""}` };
   await putRec("indzero", kit, { bins, at: Date.now() });
   for (const b of bins) {
-    const a = await adjustBinBy(env, kit, b.bin, -b.qty, `Emptied to change ${kit} to an Independent kit; put back right after (${tag})`);
+    const a = await adjustBinBy(env, kit, b.bin, -b.qty, `Emptied to change ${kit} to ${toName}; put back right after (${tag})`);
     if (!a.ok) {
       const back = await putBackRec();
       if (back?.failed.length) return { critical: true, error: `IMPORTANT: emptying ${kit} failed part way and it isn't back in full. Put back by hand: ${show(back.failed)}.` };
-      return { error: `Couldn't take ${kit} out of bin ${b.bin} to change it to Independent${a.error ? ": " + a.error : ""}. Its stock is back; nothing was assembled.` };
+      return { error: `Couldn't take ${kit} out of bin ${b.bin} to change it to ${toName}${a.error ? ": " + a.error : ""}. Its stock is back, ${stopped}.` };
     }
   }
-  r = await trySave();
-  const back = await putBackRec();
+  r = await trySave(target);
+  let back = await putBackRec();
   const total = bins.reduce((t, b) => t + b.qty, 0);
-  if (back?.failed.length) return { critical: true, error: `IMPORTANT: ${kit} was emptied to change it to Independent and isn't back in full. Put back by hand: ${show(back.failed)}.` };
-  if (!r.ok) return { error: `Sellercloud didn't change ${kit} from ${was} to Independent even with its stock out (${String(r.said).slice(0, 200)}). Its ${total} are back; nothing was assembled. Change it in its Kit tab, then try again.` };
-  return { ok: true, changed: `Changed ${kit} from ${was} to Independent so it can be assembled (its ${total} in stock were taken out and put back).` };
+  if (back?.failed.length && r.ok && !toInd) {
+    // Sellercloud wouldn't take the stock back while it's All Components: make it Independent again and put it back.
+    const again = await trySave(KIT_INDEPENDENT);
+    back = await putBackRec();
+    if (!back?.failed.length && again.ok)
+      return { error: `Sellercloud wouldn't take ${kit}'s ${total} back while it's ${toName}, so I left it Independent with its ${total} back in its bins.` };
+  }
+  if (back?.failed.length) return { critical: true, error: `IMPORTANT: ${kit} was emptied to change it to ${toName} and isn't back in full. Put back by hand: ${show(back.failed)}.` };
+  if (!r.ok) return { error: `Sellercloud didn't change ${kit} from ${was} to ${toName} even with its stock out (${String(r.said).slice(0, 200)}). Its ${total} are back, ${stopped}.${toInd ? " Change it in its Kit tab, then try again." : ""}` };
+  return { ok: true, from: first.opt, changed: `Changed ${kit} from ${was} to ${toName}${why} (its ${total} in stock were taken out and put back).` };
+}
+// { ok, changed? } or { error, critical? }. Saves the option it had, for restoreDependency after the run.
+async function ensureIndependent(env, kit, tag) {
+  return setKitDependency(env, kit, KIT_INDEPENDENT, tag, async (opt) => {
+    if (opt !== KIT_INDEPENDENT && !(await readRec("depback", kit))) await putRec("depback", kit, { opt, at: Date.now(), tag });
+  });
+}
+// After a run is done: back to the option it had before ensureIndependent switched it. A note for the message, or null.
+async function restoreDependency(env, kit, tag) {
+  if (!kit) return null;
+  const rec = await readRec("depback", kit).catch(() => null);
+  const opt = Number(rec?.opt);
+  if (!rec || !Number.isFinite(opt) || opt === KIT_INDEPENDENT) return null;
+  let r;
+  try { r = await setKitDependency(env, kit, opt, tag); } catch (e) { r = { error: `Couldn't change ${kit} back to ${DEP_NAMES[opt] || opt}: ${e.message || e}` }; }
+  if (!r.critical) await durable.delete(lockKey("depback", kit)).catch(() => {});
+  return r.ok ? r.changed || null : r.error;
+}
+async function restoreAll(env, kits, tag) {
+  const notes = [];
+  for (const k of [...new Set(kits.filter(Boolean).map((x) => String(x).trim()))]) {
+    const n = await restoreDependency(env, k, tag);
+    if (n) notes.push(n);
+  }
+  return notes.length ? " " + notes.join(" ") : "";
 }
 
 // An assembly record for one group: none, confirmed, pending (sent, Sellercloud not showing it yet) or bad.
@@ -4438,7 +4484,8 @@ async function produceProduction(env, body) {
     ? `Assembled ${plan.produced} × ${plan.final.sku} in Skustack, from bin ${bBin || fromBin} to bin ${toBin}: ${groups.map((g) => `${g.kits} with ${g.perKit}`).join(" and ")} units of ${plan.bridge.sku} (${total} in all).`
     : asm?.message || `${plan.final.sku} was already assembled.`;
   const stays = plan.steps.find((s) => s.step === "assemble" && s.leftoverStays)?.leftover || 0;
-  return { done: true, status: "assembled", message: msg + (indNotes.length ? " " + indNotes.join(" ") : "") + (empty ? ` Removed this run's ${leftover} leftover ${plan.bridge.sku} from bin ${bBin}.` : "") +
+  const restored = await restoreAll(env, [plan.final?.sku, ...(groups || []).map((g) => g.sku)], `monday item ${itemId}`);
+  return { done: true, status: "assembled", message: msg + (indNotes.length ? " " + indNotes.join(" ") : "") + restored + (empty ? ` Removed this run's ${leftover} leftover ${plan.bridge.sku} from bin ${bBin}.` : "") +
       (stays ? ` ${stays}${plan.mode === "pre-sized" ? ` ${plan.bridge.sku}` : plan.mode === "as is" ? ` ${plan.source.sku}` : ` lb of ${plan.source.sku}`} stay in bin ${fromBin}.` : "") +
       (plan.mode === "as is" && plan.short ? ` Bin ${fromBin} had only ${plan.binQty}, so ${plan.produced} kits were assembled, not ${plan.requested}.` : ""),
     disassemble: dis, disassembledEarlier: !dis && plan.mode === "pre-sized" && !(plan.binQty > 0), assemble: asm, assembles: asms, groups, emptyLeftover: empty, leftover, leftInBin: stays,
