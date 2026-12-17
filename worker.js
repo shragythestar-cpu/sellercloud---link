@@ -2160,11 +2160,22 @@ async function swapTakeOut(env, kit, other, body, state, reply, plan, tag) {
       return reply({ saved: false, continue: true, message: `Took ${kit} out of ${out.bins.map((b) => "bin " + b.bin).join(", ")} to swap its recipe. Waiting for Sellercloud to show it at 0.`, plan });
     return null; // settleSwapOut puts it back after this call's stop
   }
-  const bins = (await productBins(env, kit)).bins.filter((b) => b.qty !== 0).map((b) => ({ bin: b.bin, qty: b.qty }));
+  // Dec 17 (Shragy, Cocoa Lite 13oz stopped on "bins add up to 36, not 36": "why does this keep on happening whatever
+  // is there remove and add back after"). The old check also stopped when any bin was below 0 (a bin at -1 next to one
+  // at 37 still adds up to 36). Now: every bin above 0 is taken out and put back, a bin below 0 is left as it is
+  // (Sellercloud only refuses a recipe on stock above 0), and bins that don't add up to physical never stop the run;
+  // the difference is only noted.
+  const all = (await productBins(env, kit)).bins.filter((b) => b.qty !== 0).map((b) => ({ bin: b.bin, qty: b.qty }));
+  const bins = all.filter((b) => b.qty > 0);
+  const below = all.filter((b) => b.qty < 0);
   const phys = other.reduce((t, w) => t + (w.physical > 0 ? w.physical : 0), 0);
   const total = bins.reduce((t, b) => t + b.qty, 0);
-  if (!bins.length || bins.some((b) => b.qty < 0) || total !== phys)
-    return reply({ saved: false, error: `${kit} has stock in ${whText(other)}, but its Skustack bins add up to ${total}, not ${phys}, so I didn't take it out to swap its recipe. Check its bins in Sellercloud, then press Assemble again. Nothing was broken down or assembled.`, plan });
+  if (!bins.length)
+    return reply({ saved: false, error: `${kit} has stock in ${whText(other)}, but none of it is in a Skustack bin${below.length ? ` (${below.map((b) => `bin ${b.bin} shows ${b.qty}`).join(", ")})` : ""}, so there was nothing to take out of a bin to swap its recipe. Put it in a bin in Sellercloud, then press Assemble again. Nothing was broken down or assembled.`, plan });
+  const notes = [
+    below.length ? `Left ${below.map((b) => `bin ${b.bin} (${b.qty})`).join(", ")} as is, below 0.` : "",
+    total + below.reduce((t, b) => t + b.qty, 0) !== phys ? `Its bins hold ${total} and Sellercloud shows physical ${phys} in Skustack Warehouse, so only the ${total} in bins were taken out.` : "",
+  ].filter(Boolean).join(" ");
   await recSet("swapsk", kit, { bins, at: Date.now(), phase: "out" }, state);
   for (const b of bins) {
     const a = await adjustBinBy(env, kit, b.bin, -b.qty, `Taken out to swap ${kit}'s recipe; put back right after (${tag})`);
@@ -2176,7 +2187,7 @@ async function swapTakeOut(env, kit, other, body, state, reply, plan, tag) {
       return reply({ saved: false, error: `Couldn't take ${kit} out of bin ${b.bin} to swap its recipe${a.error ? ": " + a.error : ""}. Its stock is back. Nothing was broken down or assembled.`, plan });
     }
   }
-  return reply({ saved: false, continue: true, message: `Took ${total} ${kit} out of ${bins.map((b) => `bin ${b.bin} (${b.qty})`).join(", ")} to swap its recipe. They go back right after.`, plan });
+  return reply({ saved: false, continue: true, message: `Took ${total} ${kit} out of ${bins.map((b) => `bin ${b.bin} (${b.qty})`).join(", ")} to swap its recipe. They go back right after.${notes ? " " + notes : ""}`, plan });
 }
 // The swap import for a final that was taken out is on its way: its stock goes back once the import stops waiting.
 async function swapOutSent(kit, body, state) {
