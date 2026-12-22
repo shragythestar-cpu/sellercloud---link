@@ -380,6 +380,13 @@ async function cachedRead(kind, keyText, ttl, fn) {
   if (key) await caches.default.put(key, new Response(text, { headers: { "cache-control": `max-age=${ttl}` } })).catch(() => {});
   return text;
 }
+// Drops one kept read (e.g. the bin list after new bins are made), so the next GET reads Sellercloud again.
+async function dropCachedRead(kind, keyText) {
+  try {
+    const h = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(kind + "|" + keyText)));
+    await caches.default.delete(new Request("https://sellercloud-link.internal/read/" + [...h].map((b) => b.toString(16).padStart(2, "0")).join("")));
+  } catch {}
+}
 // Sellercloud's own answer is kept with the error (and the last one on /health), so a 409 that isn't really
 // "too many requests" shows what it was.
 let lastRefusal = null;
@@ -1177,8 +1184,11 @@ const SOAP_ADJUST = "WarehouseBin_AdjustQtyByName_WithReason";
 // qty in place through a JSON call on the "delta" host (KitTool/Load and KitTool/Save); the worker signs in there with its
 // own Sellercloud login (delta's /api/token, checked with /kittool on Nov 23). See editKitParts.
 
-async function soapCall(env, op, bodyXml) {
-  const stockOp = op === SOAP_ASSEMBLE || op === SOAP_DISASSEMBLE || op === SOAP_ADJUST;
+async function soapCall(env, op, bodyXml, opts = {}) {
+  // binCreate: the one bin-making call createBins picked from the WSDL (Dec 22). Treated like a stock call: needs
+  // ASSEMBLE_ENABLED, never cached, never repeated on its own.
+  const binMake = !!opts.binCreate && opts.binCreate === op && (op === String(env.BIN_CREATE_OP || "").trim() || binCreateLooks(op));
+  const stockOp = op === SOAP_ASSEMBLE || op === SOAP_DISASSEMBLE || op === SOAP_ADJUST || binMake;
   if (!SOAP_READS.has(op) && !stockOp) throw new HttpError(500, `SOAP call ${op} is not allowed.`);
   if (stockOp && !assembleOn(env)) throw new HttpError(403, "Kit assembly is switched off.");
   if (!env.SC_USERNAME || !env.SC_PASSWORD) throw new HttpError(500, "SC_USERNAME or SC_PASSWORD is not set.");
@@ -1406,6 +1416,169 @@ async function warehouseBinNames(env) {
   walk(xmlTree(xml));
   binListCache = { at: Date.now(), names: [...names].sort((a, b) => a.localeCompare(b)), raw: xml };
   return binListCache;
+}
+
+// ---- New bins (Dec 22, Shragy: "all prod bins are used out add 10 more"). POST /assemble/bins/create {names, template}
+// (ASSEMBLE_KEY, only when ASSEMBLE_ENABLED = yes). Makes each missing bin in Skustack Warehouse, set up like the template
+// bin (default PROD_01: same Sellable, BinType and other settings), one at a time, each read back before the next.
+// Sellercloud's bin-making SOAP call wasn't known (PROD_01..25 were made on its web page), so the worker picks it from
+// Sellercloud's own WSDL: a WarehouseBin call named add/create/insert/save whose inputs it can fill. BIN_CREATE_OP (Text,
+// optional) names it outright. When there isn't exactly one such call, nothing is sent and the answer lists the calls.
+// Never changes, moves or deletes an existing bin or any stock. Names that already exist (or exist disabled) are skipped.
+const BIN_CREATE_MAX = 10;
+const BIN_NAME_OK = /^[A-Za-z0-9_.-]{1,40}$/;
+const BIN_LOCK = new Request("https://sellercloud-link.internal/binlock");
+const binCreateLooks = (n) => /^WarehouseBins?_/i.test(n) && /(add|create|insert|save|new)/i.test(n)
+  && !/(qty|quantity|product|adjust|transfer|move|serial|lot|picture|image|delete|remove|update|setqty|get|list|all|find|search|merge|disable|enable|rename|print|label|order|kit|exist|valid)/i.test(n);
+// One bin's row (simple fields only) from a WarehouseBin_ListAll reply, disabled bins included. null = no such bin.
+function binRowOf(raw, name) {
+  let row = null;
+  const walk = (n) => {
+    if (row) return;
+    const bn = n.kids.find((c) => /^binname$/i.test(c.name) && !c.kids.length);
+    if (bn) {
+      if (xmlUnesc(bn.text.trim()).toLowerCase() === name.toLowerCase())
+        row = Object.fromEntries(n.kids.filter((c) => !c.kids.length).map((c) => [c.name, xmlUnesc(c.text.trim())]));
+      return;
+    }
+    n.kids.forEach(walk);
+  };
+  walk(xmlTree(raw));
+  return row;
+}
+const BIN_NUM_TYPES = /^(int|long|short|decimal|double|float|unsignedint|unsignedlong|unsignedshort|byte|unsignedbyte)$/;
+// A WSDL type the worker can write as plain text: xsd basics, or a simpleType (an enum like BinType).
+const binPlainType = (wsdl, t) => {
+  const lc = String(t || "").toLowerCase();
+  return lc === "string" || lc === "boolean" || lc === "datetime" || lc === "guid" || BIN_NUM_TYPES.test(lc)
+    || wsdl.includes(`<s:simpleType name="${String(t).replace(/[^\w]/g, "")}">`);
+};
+// One field's value: the new name, the warehouse, 0 for a new record's id, the template bin's value, else a safe default.
+// { skip } = leave out (optional). null = can't fill (required, unknown kind, no template value).
+function binFieldValue(f, name, wh, tpl) {
+  const lc = f.name.toLowerCase(), t = String(f.type || "").toLowerCase(), optional = f.minOccurs === "0";
+  if (lc === "binname" || lc === "name") return { v: name };
+  if (lc === "warehouseid") return { v: String(wh) };
+  if (lc === "id" || lc === "binid" || lc === "warehousebinid") return { v: "0" };
+  if (t === "datetime") return optional ? { skip: true } : { v: new Date().toISOString().slice(0, 19) };
+  if (/qty|quantity|^count$|total/.test(lc)) return BIN_NUM_TYPES.test(t) ? { v: "0" } : optional ? { skip: true } : null;
+  const tk = tpl ? Object.keys(tpl).find((k) => k.toLowerCase() === lc) : null;
+  if (tk != null && tpl[tk] !== "") return { v: tpl[tk] };
+  if (optional) return { skip: true };
+  if (t === "string") return { v: "" };
+  if (t === "boolean") return { v: "false" };
+  if (BIN_NUM_TYPES.test(t)) return { v: "0" };
+  return null;
+}
+function binFieldsXml(fields, name, wh, tpl) {
+  let xml = "";
+  const sent = [];
+  for (const f of fields) {
+    const r = binFieldValue(f, name, wh, tpl);
+    if (!r) return null;
+    if (r.skip) continue;
+    xml += `<${f.name}>${xmlEsc(r.v)}</${f.name}>`;
+    sent.push(`${f.name}=${r.v}`);
+  }
+  return { xml, sent };
+}
+// The body for one candidate call, or null when its inputs can't all be filled. Either plain inputs with the bin name
+// and warehouse among them, or one input of a bin type whose fields include BinName and WarehouseID.
+function binCreateBody(wsdl, inputs, name, wh, tpl) {
+  if (!inputs.length) return null;
+  if (inputs.every((f) => binPlainType(wsdl, f.type))) {
+    const names = inputs.map((f) => f.name.toLowerCase());
+    if (!names.some((n) => n === "binname" || n === "name") || !names.includes("warehouseid")) return null;
+    return binFieldsXml(inputs, name, wh, tpl);
+  }
+  if (inputs.length !== 1) return null;
+  const inner = wsdlTypeFields(wsdl, inputs[0].type || "");
+  const lc = inner.map((f) => f.name.toLowerCase());
+  if (!lc.includes("binname") || !lc.includes("warehouseid")) return null;
+  if (inner.some((f) => !binPlainType(wsdl, f.type) && f.minOccurs !== "0")) return null;
+  const b = binFieldsXml(inner.filter((f) => binPlainType(wsdl, f.type)), name, wh, tpl);
+  return b && { xml: `<${inputs[0].name}>${b.xml}</${inputs[0].name}>`, sent: b.sent };
+}
+async function binCreateOp(env, tpl, asked) {
+  const wsdl = await wsdlText(env);
+  const fixed = String(env.BIN_CREATE_OP || "").trim();
+  const all = wsdlOpNames(wsdl);
+  const named = fixed ? all.filter((n) => n === fixed) : all.filter(binCreateLooks);
+  const candidates = [];
+  for (const n of named) {
+    const inputs = await opFields(env, n);
+    const usable = !!binCreateBody(wsdl, inputs, "PROD_TEST", assembleWarehouse(env), tpl);
+    candidates.push({ name: n, inputs: inputs.map((f) => `${f.name}:${f.type}${f.minOccurs === "0" ? "?" : ""}`), usable });
+  }
+  // asked: the call named in the request (one of the candidates a first try listed, picked after a look at them).
+  const usable = candidates.filter((c) => c.usable && (!asked || c.name === asked));
+  return { op: usable.length === 1 ? usable[0].name : null, wsdl, candidates, fixed: fixed || null, asked: asked || null };
+}
+async function createBins(env, body) {
+  if (!assembleOn(env)) throw new HttpError(403, "Sellercloud writes are switched off.");
+  const wh = assembleWarehouse(env);
+  const names = [...new Set((Array.isArray(body?.names) ? body.names : []).map((n) => String(n || "").trim()).filter(Boolean))];
+  if (!names.length) throw new HttpError(400, "Send names: the bins to make.");
+  if (names.length > BIN_CREATE_MAX) throw new HttpError(400, `At most ${BIN_CREATE_MAX} bins at a time.`);
+  const bad = names.filter((n) => !BIN_NAME_OK.test(n));
+  if (bad.length) throw new HttpError(400, `These names can't be bins (letters, numbers, _ . - only, up to 40): ${bad.join(", ")}.`);
+  const template = String(body?.template || "PROD_01").trim();
+  if (await caches.default.match(BIN_LOCK).catch(() => null)) throw new HttpError(409, "Still making bins. Try again in a minute.");
+  await caches.default.put(BIN_LOCK, new Response("1", { headers: { "cache-control": "max-age=120" } })).catch(() => {});
+  try {
+    binListCache = null;
+    let list = await warehouseBinNames(env);
+    const tpl = binRowOf(list.raw, template);
+    if (!tpl) throw new HttpError(409, `${template} isn't a bin in Skustack Warehouse, so I can't copy its settings.`);
+    const out = { ok: true, warehouse: wh, template, templateRow: tpl, already: [], disabled: [], created: [], failed: null, op: null };
+    const todo = [];
+    for (const n of names) {
+      const row = binRowOf(list.raw, n);
+      if (!row) todo.push(n);
+      else if (/^true$/i.test(row.IsDisabled || "")) out.disabled.push(row.BinName || n);
+      else out.already.push(row.BinName || n);
+    }
+    if (!todo.length) return out;
+    const pick = await binCreateOp(env, tpl, String(body?.op || "").trim());
+    out.candidates = pick.candidates;
+    if (!pick.op) {
+      out.ok = false;
+      out.error = pick.candidates.length
+        ? `Sellercloud has ${pick.candidates.length} call${pick.candidates.length === 1 ? "" : "s"} that might make a bin${pick.fixed ? ` (BIN_CREATE_OP ${pick.fixed})` : ""}${pick.asked ? `, and ${pick.asked} isn't one the worker can fill` : ", and I couldn't tell which one to use"}. Nothing was made.`
+        : `I couldn't find a Sellercloud call that makes a bin${pick.fixed ? ` named ${pick.fixed}` : ""}. Nothing was made.`;
+      return out;
+    }
+    out.op = pick.op;
+    const inputs = await opFields(env, pick.op);
+    for (const name of todo) {
+      const b = binCreateBody(pick.wsdl, inputs, name, wh, tpl);
+      let said = null;
+      try { await soapCall(env, pick.op, b.xml, { binCreate: pick.op }); } catch (e) { said = e.message || String(e); }
+      // Read back: the bin must now be in Skustack Warehouse's list.
+      let row = null;
+      for (let i = 0; i < 4 && !row; i++) {
+        if (i) await sleep(1500);
+        binListCache = null;
+        list = await warehouseBinNames(env);
+        row = binRowOf(list.raw, name);
+      }
+      if (!row) {
+        out.ok = false;
+        out.failed = { bin: name, sent: b.sent, error: said || "Sellercloud answered, but the bin isn't in Skustack Warehouse's list." };
+        out.error = `Couldn't make bin ${name}${said ? ": " + said : "."} Stopped there; the bins after it weren't tried.`;
+        break;
+      }
+      const differs = Object.keys(tpl).filter((k) => /sellable|bintype|disabled|pickable|capacity/i.test(k) && k in row && String(tpl[k]) !== String(row[k]));
+      out.created.push({ bin: row.BinName || name, id: row.ID || row.BinID || null, sent: b.sent, settings: row,
+        differs: differs.map((k) => `${k}: ${row[k]} (${template} has ${tpl[k]})`) });
+    }
+    return out;
+  } finally {
+    // The pickers' bin list (GET /assemble/bins keeps it 10 minutes) reads Sellercloud again next time.
+    binListCache = null;
+    await dropCachedRead("soap", "WarehouseBin_ListAll|" + `<WarehouseID>${wh}</WarehouseID>`);
+    await caches.default.delete(BIN_LOCK).catch(() => {});
+  }
 }
 
 // ---- Bin contents (Nov 25, for the Hub's "auto-assign a free production bin"). READ-ONLY: what is in each named bin of
@@ -1708,6 +1881,7 @@ function wsdlTypeFields(wsdl, type) {
   return [...m[1].matchAll(/<s:element\b([^>]*)\/?>/g)].map((x) => ({
     name: (x[1].match(/\bname="([^"]+)"/) || [])[1] || null,
     type: ((x[1].match(/\btype="([^"]+)"/) || [])[1] || "").replace(/^\w+:/, "") || null,
+    minOccurs: (x[1].match(/\bminOccurs="([^"]+)"/) || [])[1] || null,
   })).filter((x) => x.name);
 }
 
@@ -4626,7 +4800,7 @@ async function handle(request, env) {
   }
   const isAssemble = p0 === "/assemble";
   const isPost = isAssemble || p0 === "/assemble/setup" || p0 === "/assemble/produce" || p0 === "/assemble/refresh" || p0 === "/assemble/clear"
-    || p0 === "/assemble/job/cancel" || p0 === "/assemble/job/ack" || p0 === "/assemble/create-product" || p0 === "/assemble/ship-out"
+    || p0 === "/assemble/job/cancel" || p0 === "/assemble/job/ack" || p0 === "/assemble/create-product" || p0 === "/assemble/bins/create" || p0 === "/assemble/ship-out"
     || p0 === "/assemble/disassemble" || p0 === "/assemble/disassemble/plan" || p0 === "/assemble/disassemble/check";
   const okMethod = p0 === "/assemble/job" || p0 === "/assemble/plan" || p0 === "/assemble/disassemble/log" ? ["GET", "POST"].includes(request.method) : isPost ? request.method === "POST" : request.method === "GET";
   if (!okMethod)
@@ -4796,6 +4970,11 @@ async function handle(request, env) {
       // Read-only: the platforms for "Create final SKU", with the SKU prefix and the Sellercloud company of each.
       return json({ platforms: platformList(env) });
 
+    case "/assemble/bins/create": {
+      let body = {};
+      try { body = (await request.json()) || {}; } catch {}
+      return json(await createBins(env, body));
+    }
     case "/assemble/create-product": {
       // Shragy's press in the Hub only: create ONE final product in a platform company. Never retried, never twice.
       let body = {};
