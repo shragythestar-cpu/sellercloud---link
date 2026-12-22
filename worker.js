@@ -1453,52 +1453,108 @@ const binPlainType = (wsdl, t) => {
   return lc === "string" || lc === "boolean" || lc === "datetime" || lc === "guid" || BIN_NUM_TYPES.test(lc)
     || wsdl.includes(`<s:simpleType name="${String(t).replace(/[^\w]/g, "")}">`);
 };
-// One field's value: the new name, the warehouse, 0 for a new record's id, the template bin's value, else a safe default.
-// { skip } = leave out (optional). null = can't fill (required, unknown kind, no template value).
-function binFieldValue(f, name, wh, tpl) {
+// An enum's names from the WSDL (e.g. WarehouseBinTypeType: Normal, ...). [] when the type isn't an enum.
+function wsdlEnumValues(wsdl, type) {
+  const open = `<s:simpleType name="${String(type || "").replace(/[^\w]/g, "")}">`;
+  const a = wsdl.indexOf(open);
+  if (a < 0) return [];
+  const b = wsdl.indexOf("</s:simpleType>", a);
+  const inner = wsdl.slice(a, b < 0 ? undefined : b);
+  return [...inner.matchAll(/<s:enumeration value="([^"]*)"/g)].map((m) => m[1]);
+}
+// Dec 22: Sellercloud's bin calls name some fields differently from WarehouseBin_ListAll's rows, so a field is filled
+// from the template row by any of these names.
+const BIN_TPL_ALIASES = {
+  issellable: ["IsSellable", "Sellable"], sellable: ["Sellable", "IsSellable"],
+  unitcapacity: ["UnitCapacity", "Capacity", "BinCapacity"], capacity: ["Capacity", "UnitCapacity"],
+  locationtype: ["LocationType", "LocationTypeID", "BinLocationType", "WarehouseBinLocationType"],
+  bintype: ["BinType", "BinTypeID", "WarehouseBinType"],
+  isprimary: ["IsPrimary", "Primary", "IsPrimaryBin"],
+  locationregion: ["LocationRegion", "LocationRegionID", "Region", "RegionID"],
+};
+function tplValue(tpl, fieldName) {
+  if (!tpl) return null;
+  const names = BIN_TPL_ALIASES[fieldName.toLowerCase()] || [fieldName];
+  for (const n of names) {
+    const k = Object.keys(tpl).find((x) => x.toLowerCase() === n.toLowerCase());
+    if (k != null && String(tpl[k]).trim() !== "") return String(tpl[k]).trim();
+  }
+  return null;
+}
+const BIN_NEVER_INPUT = /product|sku|qty|quantity|grade|serial|lot|order|kit/i;
+const BIN_ENUM_PREFER = /^(normal|regular|standard|default|none|bin|shelf|storage)$/i;
+// One field's value: the new name, the warehouse, 0 for a new record's id, the template bin's value (by name or alias,
+// in the form the WSDL wants), else a safe default. { skip } = leave out (optional). null = can't fill.
+// note: set when the value is a fallback rather than the template's own (shown in the answer).
+function binFieldValue(wsdl, f, name, wh, tpl) {
   const lc = f.name.toLowerCase(), t = String(f.type || "").toLowerCase(), optional = f.minOccurs === "0";
   if (lc === "binname" || lc === "name") return { v: name };
   if (lc === "warehouseid") return { v: String(wh) };
   if (lc === "id" || lc === "binid" || lc === "warehousebinid") return { v: "0" };
   if (t === "datetime") return optional ? { skip: true } : { v: new Date().toISOString().slice(0, 19) };
-  if (/qty|quantity|^count$|total/.test(lc)) return BIN_NUM_TYPES.test(t) ? { v: "0" } : optional ? { skip: true } : null;
-  const tk = tpl ? Object.keys(tpl).find((k) => k.toLowerCase() === lc) : null;
-  if (tk != null && tpl[tk] !== "") return { v: tpl[tk] };
+  const raw = tplValue(tpl, f.name);
+  const enums = wsdlEnumValues(wsdl, f.type);
+  if (enums.length) {
+    if (raw != null) {
+      const hit = enums.find((e) => e.toLowerCase() === raw.toLowerCase());
+      if (hit) return { v: hit };
+      if (/^\d+$/.test(raw) && Number(raw) < enums.length) return { v: enums[Number(raw)], note: `${f.name}: ${enums[Number(raw)]} (PROD_01 has ${raw})` };
+    }
+    if (optional) return { skip: true };
+    const pick = enums.find((e) => BIN_ENUM_PREFER.test(e)) || enums[0];
+    return { v: pick, note: `${f.name}: ${pick} (${raw == null ? "not on PROD_01" : `PROD_01 has ${raw}`}; choices ${enums.join("/")})` };
+  }
+  if (t === "boolean") {
+    if (raw != null && /^(true|false|1|0|yes|no)$/i.test(raw)) return { v: /^(true|1|yes)$/i.test(raw) ? "true" : "false" };
+    if (optional) return { skip: true };
+    const v = /sellable/.test(lc) ? "true" : "false";
+    return { v, note: `${f.name}: ${v} (not on PROD_01)` };
+  }
+  if (BIN_NUM_TYPES.test(t)) {
+    if (raw != null && /^-?\d+(\.\d+)?$/.test(raw)) return { v: /^(int|long|short|byte|unsigned)/.test(t) ? String(Math.trunc(Number(raw))) : raw };
+    if (optional) return { skip: true };
+    return { v: "0" };
+  }
+  if (raw != null) return { v: raw };
   if (optional) return { skip: true };
   if (t === "string") return { v: "" };
-  if (t === "boolean") return { v: "false" };
-  if (BIN_NUM_TYPES.test(t)) return { v: "0" };
   return null;
 }
-function binFieldsXml(fields, name, wh, tpl) {
+function binFieldsXml(wsdl, fields, name, wh, tpl) {
   let xml = "";
-  const sent = [];
+  const sent = [], notes = [];
   for (const f of fields) {
-    const r = binFieldValue(f, name, wh, tpl);
+    const r = binFieldValue(wsdl, f, name, wh, tpl);
     if (!r) return null;
     if (r.skip) continue;
     xml += `<${f.name}>${xmlEsc(r.v)}</${f.name}>`;
     sent.push(`${f.name}=${r.v}`);
+    if (r.note) notes.push(r.note);
   }
-  return { xml, sent };
+  return { xml, sent, notes };
 }
 // The body for one candidate call, or null when its inputs can't all be filled. Either plain inputs with the bin name
-// and warehouse among them, or one input of a bin type whose fields include BinName and WarehouseID.
+// and warehouse among them, or one input of a bin type whose fields include BinName and WarehouseID. A call that takes
+// a product, qty or grade is never a bin-maker (WarehouseBin_CreateBin puts stock in; CreateGrades sets grades).
 function binCreateBody(wsdl, inputs, name, wh, tpl) {
-  if (!inputs.length) return null;
+  if (!inputs.length || inputs.some((f) => BIN_NEVER_INPUT.test(f.name))) return null;
   if (inputs.every((f) => binPlainType(wsdl, f.type))) {
     const names = inputs.map((f) => f.name.toLowerCase());
     if (!names.some((n) => n === "binname" || n === "name") || !names.includes("warehouseid")) return null;
-    return binFieldsXml(inputs, name, wh, tpl);
+    return binFieldsXml(wsdl, inputs, name, wh, tpl);
   }
   if (inputs.length !== 1) return null;
   const inner = wsdlTypeFields(wsdl, inputs[0].type || "");
   const lc = inner.map((f) => f.name.toLowerCase());
-  if (!lc.includes("binname") || !lc.includes("warehouseid")) return null;
+  if (!lc.includes("binname") || !lc.includes("warehouseid") || inner.some((f) => BIN_NEVER_INPUT.test(f.name))) return null;
   if (inner.some((f) => !binPlainType(wsdl, f.type) && f.minOccurs !== "0")) return null;
-  const b = binFieldsXml(inner.filter((f) => binPlainType(wsdl, f.type)), name, wh, tpl);
-  return b && { xml: `<${inputs[0].name}>${b.xml}</${inputs[0].name}>`, sent: b.sent };
+  const b = binFieldsXml(wsdl, inner.filter((f) => binPlainType(wsdl, f.type)), name, wh, tpl);
+  return b && { xml: `<${inputs[0].name}>${b.xml}</${inputs[0].name}>`, sent: b.sent, notes: b.notes };
 }
+// Dec 22: Shragy's Sellercloud offers 8 calls with "create" in the name. WarehouseBin_CreateNew is the one that sets
+// everything a bin has (location type, primary, region, bin type, capacity, size, sellable), so it is used whenever it
+// exists and can be filled; the request's op, then BIN_CREATE_OP, override it.
+const BIN_CREATE_PREFERRED = "WarehouseBin_CreateNew";
 async function binCreateOp(env, tpl, asked) {
   const wsdl = await wsdlText(env);
   const fixed = String(env.BIN_CREATE_OP || "").trim();
@@ -1510,8 +1566,9 @@ async function binCreateOp(env, tpl, asked) {
     const usable = !!binCreateBody(wsdl, inputs, "PROD_TEST", assembleWarehouse(env), tpl);
     candidates.push({ name: n, inputs: inputs.map((f) => `${f.name}:${f.type}${f.minOccurs === "0" ? "?" : ""}`), usable });
   }
+  const want = asked || fixed || (candidates.some((c) => c.usable && c.name === BIN_CREATE_PREFERRED) ? BIN_CREATE_PREFERRED : "");
   // asked: the call named in the request (one of the candidates a first try listed, picked after a look at them).
-  const usable = candidates.filter((c) => c.usable && (!asked || c.name === asked));
+  const usable = candidates.filter((c) => c.usable && (!want || c.name === want));
   return { op: usable.length === 1 ? usable[0].name : null, wsdl, candidates, fixed: fixed || null, asked: asked || null };
 }
 async function createBins(env, body) {
@@ -1568,10 +1625,21 @@ async function createBins(env, body) {
         out.error = `Couldn't make bin ${name}${said ? ": " + said : "."} Stopped there; the bins after it weren't tried.`;
         break;
       }
-      const differs = Object.keys(tpl).filter((k) => /sellable|bintype|disabled|pickable|capacity/i.test(k) && k in row && String(tpl[k]) !== String(row[k]));
-      out.created.push({ bin: row.BinName || name, id: row.ID || row.BinID || null, sent: b.sent, settings: row,
-        differs: differs.map((k) => `${k}: ${row[k]} (${template} has ${tpl[k]})`) });
+      // The new bin must read back like the template (sellable, type, location, capacity, size). If not, stop here so
+      // one wrong bin is the most there can be.
+      const differs = Object.keys(tpl).filter((k) => /sellable|bintype|disabled|pickable|capacity|locationtype|locationregion|isprimary|^(width|length|height)$/i.test(k)
+        && k in row && String(tpl[k]).trim().toLowerCase() !== String(row[k]).trim().toLowerCase());
+      const made = { bin: row.BinName || name, id: row.ID || row.BinID || null, sent: b.sent, notes: b.notes, settings: row,
+        differs: differs.map((k) => `${k}: ${row[k]} (${template} has ${tpl[k]})`) };
+      out.created.push(made);
+      if (differs.length) {
+        out.ok = false;
+        out.failed = { bin: made.bin, sent: b.sent, error: "settings differ" };
+        out.error = `Made ${made.bin}, but it isn't set up like ${template} (${made.differs.join("; ")}). Stopped there; the bins after it weren't made.`;
+        break;
+      }
     }
+    out.notes = out.created.length ? out.created[0].notes : [];
     return out;
   } finally {
     // The pickers' bin list (GET /assemble/bins keeps it 10 minutes) reads Sellercloud again next time.
