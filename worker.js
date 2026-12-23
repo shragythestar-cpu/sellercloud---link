@@ -2811,14 +2811,17 @@ async function withRunPer(body) {
 // removed once at the end. One run, one set of records under the main card; every card of the run is locked to it.
 // Only through the background run (POST /assemble/job); /assemble/plan shows it.
 const SPLIT_MAX = 6;
-const SPLIT_FEATURES = { splitOutputs: true, maxOutputs: SPLIT_MAX, asIs: true, asIsPer: true, asIsSplit: true, asIsMix: true };
+const SPLIT_FEATURES = { splitOutputs: true, maxOutputs: SPLIT_MAX, asIs: true, asIsPer: true, asIsSplit: true, asIsMix: true, asIsMixSplit: true };
 // The run's outputs, checked and in a fixed form, or null when the body has none.
 function splitOutputs(env, body) {
   let raw = body?.outputs;
   if (raw == null || raw === "") return null;
   if (typeof raw === "string") { try { raw = JSON.parse(raw); } catch { throw new HttpError(400, "outputs must be a JSON list."); } }
   if (!Array.isArray(raw)) throw new HttpError(400, "outputs must be a list of { itemId, final, qty, toBin }.");
-  if (isMix(body)) throw new HttpError(400, "Split runs don't work with mix kits yet. Assemble a mix kit as one card.");
+  // Dec 23 (Shragy, "whatever you may be right please fix"): a mix kit can be split when it's As is (piece for
+  // piece). A 0.1 mix (each product broken down) still can't be split.
+  if (isMix(body) && !isAsIs(body)) throw new HttpError(400, "Split runs with a 0.1 mix kit aren't built yet. Turn on As is (piece for piece), or assemble the mix as one card.");
+  const mixSkus = isMix(body) ? new Set(listParam(body.sources).map((x) => x.toLowerCase())) : null;
   if (raw.length < 2 || raw.length > SPLIT_MAX) throw new HttpError(400, `A split run has 2 to ${SPLIT_MAX} parts, not ${raw.length}.`);
   const main = String(body.itemId || "").trim();
   if (!main) throw new HttpError(400, "itemId (the main card) is needed.");
@@ -2833,7 +2836,7 @@ function splitOutputs(env, body) {
     else if (ids.has(itemId.toLowerCase())) problems.push(`Part ${n}: card ${itemId} is listed twice.`);
     if (!final) problems.push(`Part ${n}: final (its final SKU) is needed.`);
     else if (finals.has(final.toLowerCase())) problems.push(`Part ${n}: ${final} is listed twice; each part needs its own final SKU.`);
-    else if (String(body.source || "").trim().toLowerCase() === final.toLowerCase()) problems.push(`Part ${n}: the final can't be the source SKU.`);
+    else if (String(body.source || "").trim().toLowerCase() === final.toLowerCase() || (mixSkus && mixSkus.has(final.toLowerCase()))) problems.push(`Part ${n}: the final can't be the source SKU.`);
     if (!Number.isInteger(qty) || qty < 1) problems.push(`Part ${n}: qty must be a whole number, 1 or more.`);
     if (!toBin) problems.push(`Part ${n}: toBin is needed.`);
     else if (toBin.length > 60 || /[<>&]/.test(toBin)) problems.push(`Part ${n}: that To bin name doesn't look right.`);
@@ -2862,6 +2865,7 @@ async function splitGuard(itemId) {
 }
 // The plan of a split run (READ-ONLY): the usual plan for the first part at the run's total, plus each other final.
 async function splitPlan(env, body, outs) {
+  if (isMix(body)) return splitMixAsIsPlan(env, body, outs);
   const total = outs.reduce((t, o) => t + o.qty, 0);
   const base = await productionPlan(env, { ...body, final: outs[0].final, produced: total, finalSize: outs[0].finalSize || body.finalSize,
     ...(isAsIs(body) ? { asIsPer: outs[0].asIsPer ?? body.asIsPer } : {}) });
@@ -2979,6 +2983,156 @@ async function splitAsIsPlan(env, body, outs, base, total) {
       ...(finished.has(o.key) ? { alreadyAssembled: true } : {}) })),
     alreadyAssembled: outs.filter((o) => finished.has(o.key)).map((o) => o.itemId), toAssemble: outs.filter((o) => !finished.has(o.key)).reduce((t, o) => t + o.qty, 0),
     splitGroups: groups, steps, problems, ok: problems.length === 0, features: SPLIT_FEATURES };
+}
+// A split run of an As is mix (Dec 23, Shragy: "whatever you may be right please fix"; the Dubai kit: 1 each of 4
+// products per box, 1,000 FBA + 3,609 Warehouse). Every part is a kit of per × each source, taken straight from the
+// From bin; no 0.1 break-down, no weight check, pieces left stay in the bin (as a one-card As is mix). The bin must
+// hold enough of every source for all parts still to assemble (no capping). Parts already assembled are skipped and
+// don't count against the bin. Once the run has started, the saved parts (groups record) decide what is assembled.
+// READ-ONLY, like splitPlan.
+async function splitMixAsIsPlan(env, body, outs) {
+  needCompany(env);
+  const skus = listParam(body.sources), fromBin = String(body.fromBin || "").trim();
+  if (new Set(skus.map((x) => x.toLowerCase())).size !== skus.length) throw new HttpError(400, "A SKU is listed twice in sources.");
+  const total = outs.reduce((t, o) => t + o.qty, 0);
+  const itemId = String(body.itemId || "").trim();
+  const finished = RUN_KV ? await finishedParts(body, outs) : new Set();
+  let saved = null;
+  if (RUN_KV && itemId) { const g = await readRec("groups", itemId); if (Array.isArray(g) && g.length && g[0].key && Array.isArray(g[0].parts)) saved = g; }
+  const problems = [], sources = [];
+  if (!fromBin) problems.push("Pick the From bin.");
+  for (const sku of skus) {
+    const src = await kitDefinition(env, sku);
+    if (!src.exists) { problems.push(`No product with SKU ${sku} in Sellercloud.`); sources.push({ sku, exists: false, binQty: null }); continue; }
+    let binQty = null;
+    if (fromBin) binQty = ((await productBins(env, sku)).bins.find((x) => x.bin.toLowerCase() === fromBin.toLowerCase()) || {}).qty || 0;
+    sources.push({ sku, name: src.name, exists: true, binQty });
+  }
+  const recipeText = (list) => list.map((w) => `${w.perKit} ${w.sku}`).join(" + ");
+  const fks = [], asms = [], groups = [], need = {};
+  for (let i = 0; i < outs.length; i++) {
+    const o = outs[i], isDone = finished.has(o.key);
+    const sg = saved ? saved.find((g) => g.key === o.key) : null;
+    const per = sg ? sg.perKit : asIsPer({ asIsPer: o.asIsPer ?? body.asIsPer });
+    if (per == null) problems.push(`Part ${i + 1} (${o.final}): pieces per kit must be a whole number, 1 or more.`);
+    const p = per ?? 1;
+    const want = sg ? sg.parts : skus.map((sku) => ({ sku, perKit: p }));
+    let st;
+    if (isDone) st = { step: "final kit", state: "ready", current: [], want: { parts: want } };
+    else {
+      let fin = null;
+      try { fin = await kitDefinition(env, o.final, { final: true }); }
+      catch (e) { if (e.busy) throw e; problems.push(e.message || String(e)); fin = null; }
+      if (fin && !fin.exists) { problems.push(`${o.final} isn't a product in Sellercloud. Create it there first.`); fin = null; }
+      if (!fin) st = { step: "final kit", state: "different", current: [], want: null };
+      else {
+        if (fin.sellercloudSaid && !/is not a kit/i.test(fin.sellercloudSaid)) problems.push(`Couldn't read ${o.final}'s kit parts from Sellercloud (${fin.sellercloudSaid}). Try again in a minute.`);
+        const fc = fin.components || [];
+        const sameSet = fc.length === want.length && want.every((w) => fc.some((c) => c.sku.toLowerCase() === w.sku.toLowerCase()));
+        const fState = sameSet ? (want.every((w) => fc.find((c) => c.sku.toLowerCase() === w.sku.toLowerCase()).perKit === w.perKit) ? "ready" : "to change")
+          : fc.length ? "to swap" : "to set";
+        const moves = fState === "to change" || fState === "to swap";
+        st = { step: "final kit", state: fState, current: fc, want: { parts: want }, size: p,
+          recipeFrom: moves ? fc.map((c) => ({ sku: c.sku, perKit: c.perKit })) : null, recipeTo: moves ? want : null,
+          summary: fState === "ready" ? `${o.final}: kit recipe already ${recipeText(want)} per kit.` : fState === "to change" ? `Set ${o.final}'s kit recipe ${recipeText(fc)} → ${recipeText(want)} per kit.`
+            : fState === "to swap" ? `Swap ${o.final}'s kit recipe ${recipeText(fc)} → ${recipeText(want)} per kit.` : `Set ${o.final}'s kit recipe to ${recipeText(want)} per kit.` };
+      }
+    }
+    st.action = isDone ? "skip" : actionFor(st);
+    fks.push({ ...st, sku: o.final, outKey: o.key, ...(isDone ? { alreadyAssembled: true } : {}) });
+    if (!isDone && o.qty > assembleMax(env)) problems.push(`Part ${i + 1}: at most ${assembleMax(env)} kit${assembleMax(env) === 1 ? "" : "s"} per press for now.`);
+    if (!isDone) for (const w of want) need[w.sku.toLowerCase()] = (need[w.sku.toLowerCase()] || 0) + o.qty * w.perKit;
+    groups.push({ kits: o.qty, perKit: p, sku: o.final, toBin: o.toBin, itemId: o.itemId, key: o.key, parts: want });
+    asms.push({ step: "assemble", sku: o.final, qty: o.qty, toBin: o.toBin, itemId: o.itemId, outKey: o.key, part: i + 1, fromBin: fromBin || null,
+      perKitRecipe: p, perKitSize: p, perKitActual: p, parts: want.map((w) => ({ sku: w.sku, perKit: w.perKit, units: o.qty * w.perKit })),
+      groups: [{ kits: o.qty, perKit: p }], action: isDone ? "skip" : "assemble", ...(isDone ? { alreadyAssembled: true } : {}),
+      summary: isDone ? `${o.qty} × ${o.final}: already assembled, skipped.` : `${o.qty} × ${o.final} at ${recipeText(want)} each (as is), into bin ${o.toBin}.` });
+  }
+  // Before the first press the bin must hold every source for every part still to do; after that the run's own
+  // assembly records decide (the bin has changed by then).
+  const shortOf = [];
+  if (!saved) for (const src of sources) {
+    const n = need[src.sku.toLowerCase()] || 0;
+    if (src.binQty != null && n > src.binQty) shortOf.push(`${src.binQty} of ${src.sku} (needs ${n})`);
+  }
+  if (shortOf.length) problems.push(`Bin ${fromBin} doesn't have enough for the parts still to assemble: it has ${shortOf.join(", ")}. Lower a part's qty or check the bin.`);
+  const leftover = !saved ? sources.filter((src) => src.binQty != null && src.binQty > (need[src.sku.toLowerCase()] || 0))
+    .map((src) => ({ sku: src.sku, qty: src.binQty - (need[src.sku.toLowerCase()] || 0) })) : [];
+  if (asms.length && leftover.length) Object.assign(asms[asms.length - 1], { leftoverStays: true, leftoverParts: leftover });
+  const toDo = outs.filter((o) => !finished.has(o.key));
+  return { mode: "as is", asIs: true, mix: true, split: true, needFinalSize: false, needSourceSize: false,
+    source: { sku: skus[0], name: sources[0]?.name || skus[0] }, sources, final: { sku: outs[0].final, name: null },
+    recipe: groups[0]?.parts || [], unknownTypes: [], perFinal: groups[0]?.perKit ?? 1, perSize: groups[0]?.perKit ?? 1, piecesPerKit: groups[0]?.perKit ?? 1,
+    fromBin: fromBin || null, binQty: sources[0]?.binQty ?? null, produced: total, requested: total, short: 0, warnings: [],
+    uses: Object.values(need).reduce((t, n) => t + n, 0), leftInBin: leftover,
+    outputs: outs.map((o, i) => ({ itemId: o.itemId, final: o.final, qty: o.qty, toBin: o.toBin, fba: o.fba, main: o.main, piecesPerKit: groups[i].perKit, step: asms[i].summary,
+      ...(finished.has(o.key) ? { alreadyAssembled: true } : {}) })),
+    alreadyAssembled: outs.filter((o) => finished.has(o.key)).map((o) => o.itemId), toAssemble: toDo.reduce((t, o) => t + o.qty, 0),
+    splitGroups: groups, steps: [...fks, ...asms], problems, ok: problems.length === 0, assemblyOn: assembleOn(env), maxQty: assembleMax(env), features: SPLIT_FEATURES };
+}
+// Produce for a split As is mix: one assembly per part (its final, its qty, its To bin, its recipe checked), each with
+// its own once-only record (main card #oN). The parts are saved on the first press; a later press after a stop
+// assembles only the parts that aren't assembled yet. Pieces left stay in the From bin. Nothing is broken down.
+async function splitMixAsIsProduce(env, body, outs) {
+  const skus = listParam(body.sources);
+  for (const sku of skus) if (await durable.match(lockKey("zeroed", sku)))
+    return { done: false, status: "failed", message: `${sku} was emptied for its kit setup and not put back yet. Press Run on the setup again first.` };
+  for (const k of [...new Set([...skus, ...outs.map((o) => o.final)].map((x) => String(x || "").trim()).filter(Boolean))])
+    if (await durable.match(lockKey("swapsk", k)))
+      return { done: false, status: "failed", message: `${k} was taken out of its bins to set its recipe and isn't back yet. Press Assemble again first.` };
+  const itemId = String(body.itemId || "").trim();
+  if (!itemId) throw new HttpError(400, "itemId (the monday item) is needed so a production only runs once.");
+  const fromBin = await realBin(env, binName(body.fromBin), "From");
+  const plan = await splitMixAsIsPlan(env, { ...splitBody(body, outs), fromBin }, outs);
+  const notReady = plan.steps.filter((s) => ["create", "set", "stop"].includes(s.action));
+  if (notReady.length) {
+    const ch = notReady.find((s) => s.step === "final kit" && (s.state === "to change" || s.state === "to swap"));
+    throw new HttpError(409, ch ? `${ch.sku}'s kit recipe isn't this run's numbers yet (${ch.summary}), so nothing was assembled. Run the setup again first; it changes the recipe.`
+      : "Set up the final kits first.");
+  }
+  let groups = await readRec("groups", itemId);
+  const savedOk = Array.isArray(groups) && groups.length && groups[0].key && Array.isArray(groups[0].parts);
+  if (groups && !savedOk) return { done: false, status: "single run", message: "This production already started as another kind of run, so it can't run as a split As is mix. Check Sellercloud, then clear it first." };
+  if (savedOk && (groups.length !== outs.length || groups.some((g, i) => g.key !== outs[i].key || g.sku.toLowerCase() !== outs[i].final.toLowerCase() || g.kits !== outs[i].qty)))
+    return { done: false, status: "split changed", message: "This split run started with other parts. Check Sellercloud, then clear it from the main card first." };
+  let started = !!savedOk;
+  if (savedOk) for (const g of groups) {
+    const c = await confirmAsm(env, g.key);
+    if (c.state === "pending") return { done: false, continue: true, status: "assemble not confirmed", message: c.message, groups };
+    if (c.state === "bad") return { done: false, status: "partly changed", message: c.message, groups };
+  }
+  if (!started) {
+    if (!plan.ok) throw new HttpError(409, plan.problems.join(" "));
+    groups = plan.splitGroups;
+    await putRec("groups", itemId, groups);
+  }
+  const skipDone = await finishedParts(body, outs);
+  const asms = [], indNotes = [];
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i];
+    if (await durable.match(doneKey(g.key))) continue; // this part is done
+    if (skipDone.has(g.key)) continue; // assembled before (the Hub shows that card as assembled)
+    const gTo = await realBin(env, binName(g.toBin), "To");
+    const ind = await ensureIndependent(env, g.sku, `monday item ${g.key}`);
+    if (!ind.ok) return { done: false, status: ind.critical ? "kit not put back" : "kit not independent",
+      message: `Part ${i + 1} of ${groups.length} (${g.kits} × ${g.sku}): ${ind.error}`, groups };
+    if (ind.changed) indNotes.push(ind.changed);
+    const asm = await assembleKit(env, { sku: g.sku, qty: g.kits, itemId: g.key, fromBin, toBin: gTo,
+      expectParts: g.parts.map((pt) => ({ sku: pt.sku, perKit: pt.perKit })) });
+    asms.push({ kits: g.kits, perKit: g.perKit, ...asm });
+    if (!asm.done) return { done: false, continue: !!asm.continue, status: asm.status,
+      message: `Part ${i + 1} of ${groups.length} (${g.kits} × ${g.sku}): ${asm.message}`, assemble: asm, groups };
+    if (i < groups.length - 1)
+      return { done: false, continue: true, status: "assembling",
+        message: `${ind.changed ? ind.changed + " " : ""}Assembled ${g.kits} × ${g.sku} into bin ${gTo}. Carrying on with ${groups[i + 1].kits} × ${groups[i + 1].sku}.`, assemble: asm, groups };
+  }
+  const rt = (list) => list.map((pt) => `${pt.perKit} ${pt.sku}`).join(" + ");
+  const restored = await restoreAll(env, groups.map((g) => g.sku), `monday item ${itemId}`);
+  return { done: true, status: "assembled",
+    message: `Assembled ${groups.map((g) => `${g.kits} × ${g.sku} (${rt(g.parts)} each) into bin ${g.toBin}`).join(", ")} in Skustack, as is from bin ${fromBin}. Pieces left stay in bin ${fromBin}.` +
+      (indNotes.length ? " " + indNotes.join(" ") : "") + restored,
+    assembles: asms, groups, parts: groups[0]?.parts || null,
+    outputs: groups.map((g) => ({ itemId: g.itemId, final: g.sku, qty: g.kits, toBin: g.toBin, perKit: g.perKit, state: "assembled" })) };
 }
 // The run's body with its outputs in their checked form, for the job and the produce step.
 function splitBody(body, outs) {
@@ -4146,7 +4300,7 @@ async function startSplitJob(env, body, outs) {
   for (const o of outs) if (!o.main) await durable.put(lockKey("splitof", o.itemId), itemId);
   const r = await jobCall(env, "/add", {
     itemId, itemIds: outs.map((o) => o.itemId), body: clean, mode: "single", final: outs[0].final, finals: outs.map((o) => o.final),
-    outputs: outs, sources: [String(body.source || "").trim()], fromBin, toBin: outs[0].toBin, produced: plan.produced,
+    outputs: outs, sources: isMix(body) ? listParam(body.sources) : [String(body.source || "").trim()], fromBin, toBin: outs[0].toBin, produced: plan.produced,
     startedBy: body.userId || body.startedBy || null, steps: jobStepsFrom(plan),
   });
   if (r.status !== 200) throw Object.assign(new HttpError(r.status, r.error || "Couldn't start the run."), { job: r.job });
@@ -4570,7 +4724,7 @@ async function produceProduction(env, body) {
   if (!assembleOn(env)) throw new HttpError(403, "Kit assembly is switched off. It turns on once ASSEMBLE_ENABLED is set to yes.");
   if (!RUN_KV) throw needKv();
   const outs = body.outputs != null ? splitOutputs(env, body) : null;
-  if (isMix(body)) return mixProduce(env, body);
+  if (isMix(body)) return outs ? splitMixAsIsProduce(env, body, outs) : mixProduce(env, body);
   if (!outs) await splitGuard(body.itemId);
   if (body.source && (await durable.match(lockKey("zeroed", String(body.source).trim()))))
     return { done: false, status: "failed", message: `${String(body.source).trim()} was emptied for its kit setup and not put back yet. Press Run on the setup again first.` };
