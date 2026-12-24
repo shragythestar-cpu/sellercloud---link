@@ -2178,7 +2178,11 @@ async function productionPlan(env, q) {
     if (!newSku) problems.push(`Couldn't make a 0.1 SKU from ${source.name || sourceSku}.`);
     else {
       const taken = await findProduct(env, newSku);
-      if (taken) { bridgeState = "unsure: SKU taken"; problems.push(`${newSku} already exists in Sellercloud but doesn't look like ${sourceSku}'s 0.1 product. Check it.`); }
+      if (taken) {
+        const t = await takenBridge(env, sourceSku, br.searchedFor || sourceSku, newSku);
+        bridgeState = t.state;
+        if (t.bridge) bridge = t.bridge; else problems.push(t.problem);
+      }
       else bridge = { sku: newSku, name: newSku, isNew: true };
     }
   }
@@ -2561,6 +2565,59 @@ function newBridgeSku(base) {
   const b = String(base || "").replace(/\s+/g, " ").trim();
   if (!b) return null;
   return (b.slice(0, 50 - 6).trim() + " 0.1oz");
+}
+// A short tag made from the source's whole base name (same name -> same tag), for a 0.1 SKU of its own.
+function bridgeTag(base) {
+  let h = 2166136261;
+  for (const ch of normName(base)) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619) >>> 0; }
+  return h.toString(36).slice(-4).padStart(4, "0");
+}
+// The 0.1 SKU for a source whose usual 0.1 SKU belongs to another product: the cut name + the tag + " 0.1oz" (<= 50).
+function ownBridgeSku(base) {
+  const b = String(base || "").replace(/\s+/g, " ").trim();
+  if (!b) return null;
+  return b.slice(0, 50 - 6 - 5).trim() + " " + bridgeTag(b) + " 0.1oz";
+}
+// Dec 24 (Valentines Kisses Mix 1lb stopped on "Hersheys V Kisses In Heart Box P R S Milk Ch 0.1oz already exists"):
+// a source name longer than 44 characters gets a cut 0.1 SKU, and the name search never matched it again, so the
+// run stopped on the 0.1 product it had just made. When the usual 0.1 SKU is already in Sellercloud it is used only
+// when it can only be this source's: a plain product (no kit) named like that SKU, and no other product in the catalog
+// whose name cuts to the same 0.1 SKU. Otherwise (another source shares the cut name, it's a kit, it's in another
+// company) the source gets its own 0.1 SKU with a tag from its whole name. READ-ONLY.
+// Returns { bridge, state } or { problem, state }.
+async function takenBridge(env, sourceSku, base, newSku) {
+  const lc = (x) => String(x || "").trim().toLowerCase();
+  const plainBridge = async (sku, nameOk) => {
+    let d;
+    try { d = await kitDefinition(env, sku); } catch (e) { if (e.busy) throw e; return { mine: false }; } // another company
+    if (!d.exists) return { mine: false, missing: true };
+    if (d.sellercloudSaid && !/is not a kit/i.test(d.sellercloudSaid)) return { unread: `Couldn't read ${sku}'s kit parts from Sellercloud (${d.sellercloudSaid}). Try again in a minute.` };
+    return { mine: !d.components.length && isBridgeName(sku) && nameOk(d.name || sku), d };
+  };
+  const cut = newSku.replace(/\s*0\.1oz$/i, "");
+  const first = await plainBridge(newSku, (n) => normName(n).startsWith(normName(cut)));
+  if (first.unread) return { state: "unsure", problem: first.unread };
+  // Other products whose name gives the same 0.1 SKU (only these could have made it too).
+  let siblings;
+  try {
+    const companyId = warehouseCompanyId(env);
+    const data = await scGet(env, "/catalog", { Keyword: cut, companyID: companyId ? [companyId] : undefined, pageNumber: 1, pageSize: 50 });
+    siblings = (data.Items || []).filter((p) => companyMatches(env, p))
+      .map((p) => ({ sku: String(p.ID ?? p.ProductID), name: p.ProductName ?? null }))
+      .filter((p) => lc(p.sku) !== lc(sourceSku) && !isBridgeName(p.sku) && !isBridgeName(p.name)
+        && lc(newBridgeSku(baseName(p.name || p.sku))) === lc(newSku));
+  } catch (e) {
+    if (e.busy) throw e;
+    return { state: "unsure", problem: `${newSku} is already in Sellercloud and I couldn't check which product it belongs to (${e.message || e}). Try again in a minute.` };
+  }
+  if (first.mine && !siblings.length) return { bridge: { sku: newSku, name: first.d.name || newSku }, state: "found (made earlier)" };
+  const own = ownBridgeSku(base);
+  if (!own || lc(own) === lc(newSku)) return { state: "unsure: SKU taken", problem: `${newSku} already exists in Sellercloud but doesn't look like ${sourceSku}'s 0.1 product. Check it.` };
+  const second = await plainBridge(own, () => true);
+  if (second.unread) return { state: "unsure", problem: second.unread };
+  if (second.missing) return { bridge: { sku: own, name: own, isNew: true }, state: "to create", sharedWith: siblings.map((x) => x.sku) };
+  if (second.mine) return { bridge: { sku: own, name: second.d.name || own }, state: "found (own 0.1 SKU)" };
+  return { state: "unsure: SKU taken", problem: `${newSku} and ${own} are already in Sellercloud and neither looks like ${sourceSku}'s 0.1 product. Check them.` };
 }
 
 // ---- Writes for the 0.1 flow. Each runs only on a press in the Hub (POST, ASSEMBLE_KEY). ----
@@ -3200,7 +3257,10 @@ async function mixBridge(env, sourceSku, source) {
   if (matches.length > 1) return { bridge: null, state: "unsure: more than one match", problem: `More than one 0.1 product could be ${sourceSku}'s: ${matches.map((m) => m.sku).join(", ")}.`, br };
   const newSku = newBridgeSku(br.searchedFor || sourceSku);
   if (!newSku) return { bridge: null, state: "unsure", problem: `Couldn't make a 0.1 SKU from ${source.name || sourceSku}.`, br };
-  if (await findProduct(env, newSku)) return { bridge: null, state: "unsure: SKU taken", problem: `${newSku} already exists in Sellercloud but doesn't look like ${sourceSku}'s 0.1 product. Check it.`, br };
+  if (await findProduct(env, newSku)) {
+    const t = await takenBridge(env, sourceSku, br.searchedFor || sourceSku, newSku);
+    return t.bridge ? { bridge: t.bridge, state: t.state, kitBridge: null, br } : { bridge: null, state: t.state, problem: t.problem, br };
+  }
   return { bridge: { sku: newSku, name: newSku, isNew: true }, state: "to create", kitBridge: null, br };
 }
 const mixKey = (itemId, x) => `${itemId}|${String(x).toLowerCase()}`;
