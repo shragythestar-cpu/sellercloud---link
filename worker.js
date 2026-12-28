@@ -87,6 +87,7 @@
 //     Secret LABELS_KEY, 501 until it's set); GET /labels/batches?from=&to=, /labels/batch?batchId=, /labels/file?batchId=,
 //     /labels/product-days?from=&to=&platform=|otherThan=a,b&carrier= (read-only: per product per day units/labels/spend).
 //     /labels/stats?from=&to=&groupBy=day|week|month, POST /labels/downloaded {batchId,by} (ASSEMBLE_KEY or APP_KEY).
+//     Each label may carry win (Woot item number, Dec 28), returned on its line in /labels/batch and /labels/day.
 //     PDFs in KV (TOKEN_KV, labels:file:<batchId>); batches and lines in the SQLite Durable Object LabelStore (binding LABELS).
 //   Scan station (Nov 25): the Hub's FBM printing tab (GET /scan only says so now). With the Hub key:
 //     GET /labels/day?date= (the day's batches, lines, printed packages, UPC links; each line has scSku, its Sellercloud SKU,
@@ -5895,7 +5896,9 @@ function labelsCheck(d) {
     const page = l.page == null || l.page === "" ? null : Number(l.page);
     if (page !== null && (!Number.isInteger(page) || page < 1)) problems.push(`labels[${n}]: page must be a whole number of 1 or more.`);
     return { sku, productName: str(l.productName, 255), qty, carrier: str(l.carrier, 60), service: str(l.service, 100),
-      tracking: str(l.tracking, 100), cost: Math.round(cost * 100) / 100, orderId: str(l.orderId, 100), page };
+      tracking: str(l.tracking, 100), cost: Math.round(cost * 100) / 100, orderId: str(l.orderId, 100), page,
+      // Dec 28 (Shragy: Woot labels in the Hub's Woot tab, matched by WIN): optional Woot item number, e.g. "WT1002190A".
+      win: str(l.win, 40) };
   });
   const batch = { batchId, date, platform: str(d.platform, 60), employee: str(d.employee, 100), note: str(d.note, 500), carrier: str(d.carrier, 60) };
   return { batch, lines: lines.filter(Boolean), problems };
@@ -6928,6 +6931,9 @@ export class LabelStore {
     this.sql.exec("CREATE INDEX IF NOT EXISTS batches_date ON batches(date)");
     const cols = this.sql.exec("PRAGMA table_info(batches)").toArray().map((c) => c.name);
     if (!cols.includes("carrier")) this.sql.exec("ALTER TABLE batches ADD COLUMN carrier TEXT DEFAULT ''");
+    // Dec 28: optional Woot WIN per label line (older lines have none).
+    const lcols = this.sql.exec("PRAGMA table_info(lines)").toArray().map((c) => c.name);
+    if (!lcols.includes("win")) this.sql.exec("ALTER TABLE lines ADD COLUMN win TEXT DEFAULT ''");
     // Scan station (Nov 25): printed packages (pkg = "t:" + tracking, or "i:" + the package's first line index) and
     // UPC -> label SKU links picked on the station.
     this.sql.exec(`CREATE TABLE IF NOT EXISTS printed (batch_id TEXT NOT NULL, pkg TEXT NOT NULL, printed_at TEXT, by TEXT, times INTEGER DEFAULT 1,
@@ -6970,7 +6976,8 @@ export class LabelStore {
     return "Dec 14 Walmart batches " + today.length + "; moved off Dec 15: " + (moved.join(", ") || "none") + "; kept on Dec 15: " + (kept.join(", ") || "none");
   }
   lineRow(l) {
-    return { sku: l.sku, productName: l.product_name, qty: l.qty, carrier: l.carrier, service: l.service, tracking: l.tracking, cost: l.cost, orderId: l.order_id, page: l.page };
+    return { sku: l.sku, productName: l.product_name, qty: l.qty, carrier: l.carrier, service: l.service, tracking: l.tracking, cost: l.cost, orderId: l.order_id, page: l.page,
+      ...(l.win ? { win: l.win } : {}) };
   }
   linesFor(ids) {
     const by = new Map(ids.map((id) => [id, []]));
@@ -7005,8 +7012,8 @@ export class LabelStore {
         total_cost = excluded.total_cost, file_size = excluded.file_size`,
         b.batchId, b.date, b.platform, b.employee, b.note, b.uploadedAt, b.labels, b.units, b.totalCost, b.fileSize);
       this.sql.exec("UPDATE batches SET carrier = ? WHERE batch_id = ?", b.carrier || "", b.batchId);
-      lines.forEach((l, i) => this.sql.exec(`INSERT INTO lines (batch_id, idx, sku, product_name, qty, carrier, service, tracking, cost, order_id, page)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, b.batchId, i, l.sku, l.productName, l.qty, l.carrier, l.service, l.tracking, l.cost, l.orderId, l.page));
+      lines.forEach((l, i) => this.sql.exec(`INSERT INTO lines (batch_id, idx, sku, product_name, qty, carrier, service, tracking, cost, order_id, page, win)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, b.batchId, i, l.sku, l.productName, l.qty, l.carrier, l.service, l.tracking, l.cost, l.orderId, l.page, l.win || ""));
       return out({ ok: true, replaced: had });
     }
     if (path === "/list") {
