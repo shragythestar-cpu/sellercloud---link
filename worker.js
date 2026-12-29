@@ -4226,6 +4226,99 @@ async function forgetSettledSplitStop(env, itemId, outs) {
 // or we have a display of a few items and devide into separate items"). A kit in Sellercloud is broken into its parts:
 // the packs come out of the From bin and the parts go into the To bin (Sellercloud puts all parts in one bin).
 // One press = one runId = at most one disassemble call, ever. Only products that are already kits can be broken down.
+// ---- Kit setup for one product (Dec 29, Shragy, Hersheys Full Size Bars Variety Pack 45oz 30ct: "you can set it up" /
+// "its a 30 ct it says in the sku" / "ignore the kinds this time"). POST /assemble/kit-setup makes a product that isn't
+// a kit yet a kit of ONE part × perKit, so Disassemble can break it down. Same rule as the assemble setup (his Dec 3 and
+// Dec 17 rules): a product with stock gets its Skustack bins taken out (saved in a record first), FBA, FBA Interim and
+// WFS taken to 0 (Dec 10, not put back), the kit sent, and exactly the same units put back in the same bins once the kit
+// shows or the call stops. Short steps: { continue: true } while there's more; the Hub calls again with `state`.
+// preview: true only reads. Never changes a product that already is a kit.
+async function kitSetupRead(env, kit, part, perKit) {
+  const problems = [];
+  const k = await kitDefinition(env, kit, { final: true });
+  let p = null;
+  if (!k.exists) problems.push(`No product with SKU ${kit} in Sellercloud.`);
+  if (part) {
+    try { p = await kitDefinition(env, part); }
+    catch (e) { if (e.busy) throw e; problems.push(e.message || String(e)); }
+    if (p && !p.exists) problems.push(`No product with SKU ${part} in Sellercloud. Create it first.`);
+    if (p?.exists && p.components.some((c) => c.sku.toLowerCase() === kit.toLowerCase())) problems.push(`${part} is a kit made of ${kit}, so ${kit} can't be made of ${part}.`);
+  } else problems.push("Pick the part.");
+  if (part && part.toLowerCase() === kit.toLowerCase()) problems.push("The part can't be the product itself.");
+  if (!Number.isInteger(perKit) || perKit < 1 || perKit > 100000) problems.push("Enter how many parts are in one (a whole number).");
+  const same = k.isKit && k.components.length === 1 && !!part && k.components[0].sku.toLowerCase() === part.toLowerCase() && k.components[0].perKit === perKit;
+  if (k.isKit && !same) problems.push(`${kit} is already a kit (${k.components.map((c) => `${c.perKit} × ${c.sku}`).join(", ")}). Nothing is changed here.`);
+  const bins = k.exists ? (await productBins(env, kit)).bins.filter((b) => b.qty !== 0).map((b) => ({ bin: b.bin, qty: b.qty })) : [];
+  const totals = k.exists ? (await warehouseTotals(env, kit)).filter((w) => w.physical !== 0 || w.available !== 0) : [];
+  if (totals.length) {
+    const info = await warehouseInfo(env, totals.map((w) => w.id)).catch(() => ({}));
+    for (const w of totals) if (!w.name) w.name = info[w.id]?.name || null;
+  }
+  return { kit: { sku: kit, exists: k.exists, name: k.name, company: k.company ?? null, isKit: k.isKit, components: k.components },
+    part: p ? { sku: part, exists: p.exists, name: p.name, company: p.company ?? null, isKit: p.isKit } : null,
+    perKit, done: same, bins, warehouses: totals, problems, ok: problems.length === 0 && !same, assemblyOn: assembleOn(env) };
+}
+async function kitSetup(env, body) {
+  if (!RUN_KV) throw needKv();
+  const kit = String(body?.kit || "").trim(), part = String(body?.part || "").trim(), perKit = Number(body?.perKit);
+  if (!kit) throw new HttpError(400, "kit is needed (the product to make a kit).");
+  if (body?.preview) return { preview: true, ...(await kitSetupRead(env, kit, part, perKit)) };
+  if (!assembleOn(env)) throw new HttpError(403, "Sellercloud writes are switched off. They turn on once ASSEMBLE_ENABLED is set to yes.");
+  if (await isLocked("setupcall", kit)) return { saved: false, continue: true, message: "Still working on the last step.", state: body.state || {} };
+  await lock("setupcall", kit, 60);
+  const sb = { ...body, final: kit };
+  let r;
+  try {
+    try { r = await kitSetupStep(env, sb, kit, part, perKit); }
+    catch (e) {
+      const s2 = await settleSwapOut(env, sb, null, e.message || String(e)).catch(() => null);
+      if (s2 && s2.error) { const e2 = new HttpError(e.status || 502, s2.error); if (e.busy) e2.busy = e.busy; throw e2; }
+      throw e;
+    }
+    r = await settleSwapOut(env, sb, r, null);
+  } finally { await unlock("setupcall", kit); }
+  // What Sellercloud shows now, for the Hub to show (reads only).
+  try {
+    r.recipe = await kitRecipe(env, kit);
+    r.binsNow = (await productBins(env, kit)).bins.filter((b) => b.qty !== 0).map((b) => ({ bin: b.bin, qty: b.qty }));
+  } catch { /* the answer stands without them */ }
+  return r;
+}
+async function kitSetupStep(env, body, kit, part, perKit) {
+  const state = {};
+  const tag = `kit setup, monday item ${String(body.itemId || "").slice(0, 40) || "?"}`;
+  const reply = (r) => ({ ...r, state: mergeState(body.state, state) });
+  const job = await recGet("kitjob", kit, body);
+  const out = await recGet("swapsk", kit, body);
+  const k = await kitDefinition(env, kit, { final: true });
+  if (!k.exists) return reply({ saved: false, error: `No product with SKU ${kit} in Sellercloud.` });
+  if (k.isKit) {
+    const same = k.components.length === 1 && k.components[0].sku.toLowerCase() === part.toLowerCase() && k.components[0].perKit === perKit;
+    if (job) await recDel("kitjob", kit, state);
+    if (same) return reply({ saved: true, message: `${kit} is now a kit of ${perKit} × ${part} in Sellercloud.` });
+    const shows = k.components.map((c) => `${c.perKit} × ${c.sku}`).join(", ");
+    if (!job && !out) return reply({ saved: false, error: `${kit} is already a kit (${shows}). Nothing was changed.` });
+    return reply({ saved: false, error: `${kit} reads back as ${shows}, not ${perKit} × ${part}. Check its Kit tab in Sellercloud.` });
+  }
+  if (job) {
+    const j = job.jobId ? await kitJob(env, job.jobId).catch(() => ({})) : {};
+    if (j.error) { await recDel("kitjob", kit, state); return reply({ saved: false, error: `Setting ${kit}: Sellercloud said: ${String(j.error).slice(0, 300)}` }); }
+    if (Date.now() - (job.at || 0) < KIT_WAIT_MS) return reply({ saved: false, continue: true, message: `Waiting for Sellercloud to show ${kit}'s kit.` });
+    await recDel("kitjob", kit, state);
+    return reply({ saved: false, pending: true, message: `Sellercloud hadn't shown ${kit}'s kit after 2 minutes.${j.said ? ` Import job ${job.jobId}: ${j.said.slice(0, 200)}.` : ""} Check its Kit tab in a minute, then press Set up again.` });
+  }
+  const read = await kitSetupRead(env, kit, part, perKit);
+  if (!read.ok) return reply({ saved: false, error: read.problems.join(" ") || "Nothing to set up." });
+  // Skustack bins out (saved first), FBA / FBA Interim / WFS to 0; each answers continue while it waits.
+  const z = await emptyFinalForKit(env, kit, body, state, reply, null, tag, false);
+  if (z) return z;
+  const sent = await sendKit(env, { kit, part, perKit }, false);
+  if (sent.error) return reply({ saved: false, error: `Setting ${kit}: ${sent.error}` });
+  await swapOutSent(kit, body, state);
+  await recSet("kitjob", kit, { jobId: sent.jobId, at: Date.now(), part, perKit }, state);
+  return reply({ saved: false, continue: true, message: `Sent ${kit}'s kit (${perKit} × ${part}) to Sellercloud. Waiting for it to show.` });
+}
+
 async function disassemblePlan(env, body) {
   const sku = String(body.sku || "").trim(), qty = Number(body.qty), fromBin = String(body.fromBin || "").trim();
   const toBinIn = String(body.toBin || "").trim() || fromBin;
@@ -5084,7 +5177,7 @@ async function handle(request, env) {
   const isAssemble = p0 === "/assemble";
   const isPost = isAssemble || p0 === "/assemble/setup" || p0 === "/assemble/produce" || p0 === "/assemble/refresh" || p0 === "/assemble/clear"
     || p0 === "/assemble/job/cancel" || p0 === "/assemble/job/ack" || p0 === "/assemble/create-product" || p0 === "/assemble/bins/create" || p0 === "/assemble/ship-out"
-    || p0 === "/assemble/disassemble" || p0 === "/assemble/disassemble/plan" || p0 === "/assemble/disassemble/check";
+    || p0 === "/assemble/disassemble" || p0 === "/assemble/disassemble/plan" || p0 === "/assemble/disassemble/check" || p0 === "/assemble/kit-setup";
   const okMethod = p0 === "/assemble/job" || p0 === "/assemble/plan" || p0 === "/assemble/disassemble/log" ? ["GET", "POST"].includes(request.method) : isPost ? request.method === "POST" : request.method === "GET";
   if (!okMethod)
     return json({ error: isPost ? `Use POST for ${p0}.` : "Only GET is allowed here." }, 405);
@@ -5477,6 +5570,12 @@ async function handle(request, env) {
       return json(rest, status);
     }
 
+    case "/assemble/kit-setup": {
+      let body;
+      try { body = await request.json(); } catch { return json({ error: "Send the details as JSON." }, 400); }
+      const r = await kitSetup(env, body || {});
+      return json(r, r.preview || r.saved || r.pending || r.continue ? 200 : 409);
+    }
     case "/assemble/setup":
     case "/assemble/produce": {
       let body;
