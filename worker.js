@@ -3233,6 +3233,8 @@ function sourceKind(sku, name, given) {
   const t = `${sku} ${name || ""}`;
   const named = sizeFromName(sku) || sizeFromName(name);
   if (given) {
+    // Dec 30 (Shragy: "1 product here is piece"): used as whole units, never weighed or broken down.
+    if (/^(piece|pieces|pc|pcs)$/i.test(given)) return { type: "piece", from: "picked", unitsPer: 1, ozPer: null, size: null };
     if (/^lbs?$/i.test(given)) return { type: "lb", from: "picked", unitsPer: 160, ozPer: 16, size: "1 lb" };
     if (/^oz$/i.test(given)) return named && named.whole
       ? { type: "oz", from: "picked", unitsPer: named.units, ozPer: named.oz, size: named.text }
@@ -3392,7 +3394,13 @@ async function mixPlan(env, q) {
   if (!Number.isInteger(produced) || produced < 1) throw new HttpError(400, "produced must be a whole number, 1 or more.");
   if (isAsIs(q)) return mixAsIsPlan(env, q, skus, finalSku, fromBin, produced);
   const maxPct = Math.max(1, Number(q.maxDiffPct) || Number(env.PRODUCE_MAX_DIFF_PCT || 10) || 10);
-  const bBin = bridgeBinName(env), run = q.mixRun || null, dis = q.mixDis || {};
+  const run = q.mixRun || null, dis = q.mixDis || {};
+  // A piece product stays in the From bin, so with one in the mix the weighed products break down into the From bin
+  // too and the one assembly runs from there (an assembly takes all its parts from one bin).
+  const isPiece = (sku) => /^(piece|pieces|pc|pcs)$/i.test(types[sku.toLowerCase()] || "");
+  const hasPiece = skus.some(isPiece);
+  const bBin = run?.bridgeBin || (hasPiece && fromBin ? fromBin : bridgeBinName(env));
+  const savedPer = new Map((run?.parts || []).map((p) => [p.sku.toLowerCase(), p]));
   const problems = [], steps = [], sources = [], unknownTypes = [];
   if (!fromBin) problems.push("Pick the From bin.");
 
@@ -3400,12 +3408,24 @@ async function mixPlan(env, q) {
   if (!final.exists) problems.push(`${finalSku} isn't a product in Sellercloud. Create it there first.`);
   else if (final.sellercloudSaid && !/is not a kit/i.test(final.sellercloudSaid)) problems.push(`Couldn't read ${finalSku}'s kit parts from Sellercloud (${final.sellercloudSaid}). Try again in a minute.`);
   const finalSize = sizeTyped(q.finalSize) || sizeFromName(finalSku) || sizeFromName(final.name);
-  if (!finalSize) problems.push(`Size not clear for ${finalSku}. Enter the size.`);
+  const allPiece = skus.every(isPiece);
+  if (!finalSize && !allPiece) problems.push(`Size not clear for ${finalSku}. Enter the size${hasPiece ? " (only what the weighed products add per kit)" : ""}.`);
 
   for (const sku of skus) {
     const src = await kitDefinition(env, sku);
-    if (!src.exists) { problems.push(`No product with SKU ${sku} in Sellercloud.`); sources.push({ sku, exists: false, type: "unknown" }); continue; }
+    if (!src.exists) { problems.push(`No product with SKU ${sku} in Sellercloud.`); sources.push({ sku, exists: false, type: isPiece(sku) ? "piece" : "unknown" }); continue; }
     if (src.sellercloudSaid && !/is not a kit/i.test(src.sellercloudSaid)) problems.push(`Couldn't read ${sku}'s kit parts from Sellercloud (${src.sellercloudSaid}). Try again in a minute.`);
+    if (isPiece(sku)) {
+      // Piece: goes into the kit as itself, whole units from the From bin. No 0.1 product, no break-down, not weighed.
+      const sp = savedPer.get(sku.toLowerCase());
+      let binQty = null;
+      if (sp) binQty = sp.units;
+      else if (fromBin) binQty = ((await productBins(env, sku)).bins.find((x) => x.bin.toLowerCase() === fromBin.toLowerCase()) || {}).qty || 0;
+      if (fromBin && !sp && !(binQty > 0)) problems.push(`Bin ${fromBin} has no ${sku}.`);
+      sources.push({ sku, name: src.name, exists: true, type: "piece", typeFrom: "picked", size: null, unitsPer: 1, bridge: null,
+        bridgeState: "not needed (piece)", binQty, units: binQty, weightOz: null, brokenDown: false, piece: true });
+      continue;
+    }
     const b = await mixBridge(env, sku, src);
     if (b.problem) problems.push(b.problem);
     const kind = sourceKind(sku, src.name, types[sku.toLowerCase()]);
@@ -3452,14 +3472,15 @@ async function mixPlan(env, q) {
           summary: binQty > 0 && units != null && b.bridge ? `Break down ${binQty} ${sku} from bin ${fromBin} into ${units} units of ${b.bridge.sku} in bin ${bBin}.` : null });
   }
 
-  // Weight check: in = this run's sources, out = final size × qty produced.
-  const known = sources.every((x) => x.weightOz != null);
-  const inOz = known ? round3(sources.reduce((t, x) => t + x.weightOz, 0)) : null;
-  const outOz = finalSize ? round3(finalSize.oz * produced) : null;
+  // Weight check: in = this run's weighed sources (piece products left out), out = final size × qty produced.
+  const weighed = sources.filter((x) => !x.piece);
+  const known = weighed.every((x) => x.weightOz != null) && sources.every((x) => !x.piece || x.units != null);
+  const inOz = known && weighed.length ? round3(weighed.reduce((t, x) => t + x.weightOz, 0)) : null;
+  const outOz = finalSize && weighed.length ? round3(finalSize.oz * produced) : null;
   const diffPct = inOz != null && outOz ? Math.round(Math.abs(inOz - outOz) / outOz * 1000) / 10 : null;
-  const weight = { inOz, outOz, inLb: inOz != null ? round3(inOz / 16) : null, outLb: outOz != null ? round3(outOz / 16) : null, diffPct, maxPct, ok: diffPct != null && diffPct <= maxPct };
+  const weight = { inOz, outOz, inLb: inOz != null ? round3(inOz / 16) : null, outLb: outOz != null ? round3(outOz / 16) : null, diffPct, maxPct, ok: (diffPct != null && diffPct <= maxPct) || (known && !weighed.length) };
   if (diffPct != null && diffPct > maxPct)
-    problems.push(`The weight doesn't add up: ${weight.inLb} lb goes in (${sources.map((x) => `${x.sku} ${round3(x.weightOz / 16)} lb`).join(", ")}), but ${produced} × ${finalSize.text} is ${weight.outLb} lb, ${diffPct}% off. More than ${maxPct}% off blocks. Check the qty produced and the bins.`);
+    problems.push(`The weight doesn't add up: ${weight.inLb} lb goes in (${weighed.map((x) => `${x.sku} ${round3(x.weightOz / 16)} lb`).join(", ")}), but ${produced} × ${finalSize.text} is ${weight.outLb} lb, ${diffPct}% off.${hasPiece ? " Piece products aren't weighed, so the size is only what the weighed products add per kit." : ""} More than ${maxPct}% off blocks. Check the qty produced and the bins.`);
 
   // One recipe line per 0.1 product (two sources with the same 0.1 product share a line).
   const byBridge = new Map();
@@ -3468,15 +3489,20 @@ async function mixPlan(env, q) {
     const e = byBridge.get(k) || { sku: x.bridge.sku, units: 0, sources: [] };
     e.units += x.units; e.sources.push(x.sku); byBridge.set(k, e);
   }
-  const savedPer = new Map((run?.parts || []).map((p) => [p.sku.toLowerCase(), p]));
   const parts = [...byBridge.values()].map((e) => {
     const sp = savedPer.get(e.sku.toLowerCase());
     const perKit = sp ? sp.perKit : Math.floor(e.units / produced);
     const leftover = sp ? sp.leftover : e.units - perKit * produced;
     return { sku: e.sku, sources: e.sources, units: sp ? sp.units : e.units, perKit, leftover };
   });
-  for (const pt of parts) if (!(pt.perKit >= 1)) problems.push(`${pt.units} units of ${pt.sku} aren't enough for ${produced} kits.`);
-  const allParts = known && sources.every((x) => x.bridge) && parts.length > 0;
+  // Piece products: one recipe line each, per kit = bin qty ÷ qty produced rounded down; what's left stays in the bin.
+  for (const x of sources) if (x.piece && x.units != null) {
+    const sp = savedPer.get(x.sku.toLowerCase());
+    const perKit = sp ? sp.perKit : Math.floor(x.units / produced);
+    parts.push({ sku: x.sku, sources: [x.sku], units: sp ? sp.units : x.units, perKit, leftover: sp ? sp.leftover : x.units - perKit * produced, piece: true });
+  }
+  for (const pt of parts) if (!(pt.perKit >= 1)) problems.push(`${pt.units} ${pt.piece ? "" : "units of "}${pt.sku} aren't enough for ${produced} kits.`);
+  const allParts = known && weighed.every((x) => x.bridge) && parts.length > 0;
 
   // The final's recipe: one line per 0.1 product at this run's real per kit.
   const fc = final.components || [];
@@ -3495,14 +3521,14 @@ async function mixPlan(env, q) {
       : fState === "to set" ? `Set the kit recipe to ${recipeText(want)} per kit.` : null });
   steps.push({ step: "assemble", sku: finalSku, qty: produced, fromBin: bBin, parts: allParts ? parts : null,
     summary: allParts ? `${produced} kits × (${recipeText(parts)}), one assembly from bin ${bBin}.` : null });
-  for (const pt of parts) if (pt.leftover > 0)
+  for (const pt of parts) if (pt.leftover > 0 && !pt.piece)
     steps.push({ step: "empty leftover", sku: pt.sku, bin: bBin, qty: pt.leftover,
       summary: `Remove this run's ${pt.leftover} leftover ${pt.sku} from bin ${bBin} after assembling (adjustment, reason names the run); other stock in the bin stays.` });
 
   if (produced > assembleMax(env)) problems.push(`At most ${assembleMax(env)} kit${assembleMax(env) === 1 ? "" : "s"} per press for now.`);
   for (const st of steps) st.action = actionFor(st);
   return { mode: "mix", source: null, sources, final: { sku: finalSku, name: final.name, size: finalSize }, parts, recipe: want,
-    weight, unknownTypes, perFinal: null, fromBin: fromBin || null, bridgeBin: bBin, produced, steps, problems,
+    weight, unknownTypes, perFinal: null, fromBin: fromBin || null, bridgeBin: bBin, hasPiece, produced, steps, problems,
     ok: problems.length === 0 && unknownTypes.length === 0, assemblyOn: assembleOn(env), maxQty: assembleMax(env) };
 }
 
@@ -3671,9 +3697,9 @@ async function mixProduce(env, body) {
   if (!run) {
     if (assembled) return { done: false, status: "no break-down record", message: `${plan.final.sku} was assembled for this item, but there's no record of the mix run. Check Sellercloud, then clear and run again.` };
     if (!plan.ok) throw new HttpError(409, [...plan.problems, ...(plan.unknownTypes.length ? [`Pick bulk by lb or oz for ${plan.unknownTypes.join(", ")}.`] : [])].join(" "));
-    run = { produced: plan.produced, final: plan.final.sku, at: Date.now(),
-      sources: plan.sources.map((x) => ({ sku: x.sku, bridge: x.bridge.sku, qty: x.binQty, unitsPer: x.unitsPer, units: x.units })),
-      parts: plan.parts.map((pt) => ({ sku: pt.sku, units: pt.units, perKit: pt.perKit, leftover: pt.leftover, sources: pt.sources })) };
+    run = { produced: plan.produced, final: plan.final.sku, at: Date.now(), bridgeBin: plan.bridgeBin,
+      sources: plan.sources.filter((x) => !x.piece).map((x) => ({ sku: x.sku, bridge: x.bridge.sku, qty: x.binQty, unitsPer: x.unitsPer, units: x.units })),
+      parts: plan.parts.map((pt) => ({ sku: pt.sku, units: pt.units, perKit: pt.perKit, leftover: pt.leftover, sources: pt.sources, ...(pt.piece ? { piece: true } : {}) })) };
     await putRec("mixrun", itemId, run);
   }
   const breakdowns = [];
@@ -3722,6 +3748,12 @@ async function mixProduce(env, body) {
     }
     // 2. Wait for this run's units of each 0.1 product in the 0.1 bin (over what it held before), then ONE assembly.
     for (const pt of run.parts) {
+      if (pt.piece) {
+        // A piece product isn't broken down: the From bin (= this run's assembly bin) has to hold the run's pieces.
+        const needP = pt.perKit * run.produced, have = await binQtyOf(env, pt.sku, bBin);
+        if (have < needP) return { done: false, status: "numbers off", message: `Bin ${bBin} now has ${have} of ${pt.sku}, fewer than the ${needP} this run needs (${pt.perKit} per kit). Nothing was assembled. Check Sellercloud.`, breakdowns };
+        continue;
+      }
       const base = await readRec("brbase", mixKey(itemId, "base:" + pt.sku));
       if (!base) return { done: false, status: "no break-down record", message: `There's no record of what bin ${bBin} held of ${pt.sku} before this run, so I didn't assemble (it would mix in other stock). Check Sellercloud, then clear and run again.` };
       const need = pt.perKit * run.produced;
@@ -3739,7 +3771,7 @@ async function mixProduce(env, body) {
   // 3. Each 0.1 product's leftover: only this run's, out of the 0.1 bin.
   const removed = [];
   for (const pt of run.parts) {
-    if (!(pt.leftover > 0)) continue;
+    if (!(pt.leftover > 0) || pt.piece) continue; // a piece product's extra stays in the bin
     const eKey = mixKey(itemId, pt.sku);
     if (await isLocked("emptied", eKey)) continue;
     if (!(pt.leftover < run.produced)) return { done: false, status: "leftover too big", message: `Assembled, but ${pt.leftover} units of ${pt.sku} are left, more than one per kit, so I didn't remove them. Check the counts.` };
