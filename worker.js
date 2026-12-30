@@ -2208,13 +2208,11 @@ async function productionPlan(env, q) {
   if (srcKitToSet) {
     srcStock = await sourceStock(env, sourceSku);
     if (srcStock.problem) problems.push(srcStock.problem);
-    else if (srcStock.bins.length)
-      steps.push({ step: "empty source", sku: sourceSku, bins: srcStock.bins, total: srcStock.total, warehouse: assembleWarehouse(env) });
+    else { const [take] = sourceStockSteps(env, sourceSku, srcStock); if (take) steps.push(take); }
   }
   steps.push({ step: "source kit", state: kitBridge ? "ready" : source.components.length ? "different" : "to set",
     current: source.components, want: units != null && bridge ? { sku: bridge.sku, perKit: units } : null, sizeTyped: srcSize });
-  if (srcStock && !srcStock.problem && srcStock.bins.length)
-    steps.push({ step: "put back source", sku: sourceSku, bins: srcStock.bins, total: srcStock.total, warehouse: assembleWarehouse(env) });
+  if (srcStock && !srcStock.problem) { const [, back] = sourceStockSteps(env, sourceSku, srcStock); if (back) steps.push(back); }
 
   // Step 3: disassemble all of the source in the From bin into the 0.1 bin (BRIDGE_BIN, default 0.1oz_Bulk_Bin).
   // Shragy, Nov 19: a run uses only the 0.1 units its own break-down made, never other stock of that 0.1 product
@@ -2302,8 +2300,14 @@ async function sourceStock(env, sku) {
     for (const r of elsewhere) if (!r.name) r.name = info[r.id]?.name || null;
     elsewhere = elsewhere.filter((r) => !isSwapZeroWh(env, r));
   }
-  if (elsewhere.length)
-    return { bins: [], total: 0, problem: `${sku} has stock outside Skustack (${elsewhere.map((r) => `${r.name || "warehouse " + r.id}: ${r.physical}`).join(", ")}). It must be at 0 everywhere to become a kit, and I only empty Skustack bins and FBA, FBA Interim and WFS. Move it first.` };
+  // Dec 30 (Shragy's Dec 17 rule "whatever is there remove and add back after"; Lilys 3.5oz at -20 in Default
+  // Warehouse): a count in another warehouse is brought to 0 with one adjustment (REST AdjustPhysicalInventory,
+  // AdjustmentType 1 = add for a count below 0, 0 = subtract above 0) and the same count put back once the kit
+  // shows. Only available stock with no physical count can't be moved that way, so that one still stops.
+  const stuck = elsewhere.filter((r) => r.physical === 0 && r.available > 0);
+  if (stuck.length)
+    return { bins: [], total: 0, others: [], problem: `${sku} shows available stock with no physical count in ${stuck.map((r) => `${r.name || "warehouse " + r.id} (available ${r.available})`).join(", ")}. An adjustment can't bring that to 0, and it must be at 0 everywhere to become a kit. Check it in Sellercloud first.` };
+  const others = elsewhere.filter((r) => r.physical !== 0).map((r) => ({ id: r.id, name: r.name || "warehouse " + r.id, qty: r.physical }));
   const here = rows.find((r) => r.id === wh) || { physical: 0, available: 0 };
   // Dec 10: units reserved for orders (available below physical) don't block. The bins are emptied and put back
   // exactly; orders keep their reservation, and Sellercloud only refuses a kit while available is above 0.
@@ -2313,7 +2317,22 @@ async function sourceStock(env, sku) {
   const bins = (await productBins(env, sku)).bins.filter((b) => b.qty > 0).map((b) => ({ bin: b.bin, qty: b.qty }));
   const total = bins.reduce((a, b) => a + b.qty, 0);
   void here;
-  return { bins, total, problem: null };
+  return { bins, total, others, problem: null };
+}
+// "Default Warehouse: -20 → 0 (add 20)" for the step list.
+const othersText = (others, back) => others.map((o) => back
+  ? `${o.name}: 0 → ${o.qty} (${o.qty < 0 ? "take out" : "add"} ${Math.abs(o.qty)})`
+  : `${o.name}: ${o.qty} → 0 (${o.qty < 0 ? "add" : "take out"} ${Math.abs(o.qty)})`).join(", ");
+// The empty-source and put-back steps for a source that becomes a kit (bins in Skustack, counts elsewhere).
+function sourceStockSteps(env, sku, stock) {
+  const others = stock.others || [];
+  if (!stock.bins.length && !others.length) return [null, null];
+  const where = stock.bins.length ? `${stock.total} out of ${stock.bins.map((e) => "bin " + e.bin).join(", ")}` : "";
+  const take = { step: "empty source", sku, bins: stock.bins, total: stock.total, warehouse: assembleWarehouse(env), others,
+    summary: `Bring ${sku} to 0 to set its kit: ${[where && "take " + where, others.length && othersText(others, false)].filter(Boolean).join("; ")}. Put back right after.` };
+  const back = { step: "put back source", sku, bins: stock.bins, total: stock.total, warehouse: assembleWarehouse(env), others,
+    summary: `Put ${sku} back: ${[stock.bins.length && `${stock.total} in ${stock.bins.map((e) => "bin " + e.bin).join(", ")}`, others.length && othersText(others, true)].filter(Boolean).join("; ")}.` };
+  return [take, back];
 }
 // Physical and available qty of one product in every warehouse.
 async function warehouseTotals(env, sku) {
@@ -2786,6 +2805,62 @@ async function putBackChecked(env, sku, bins, reason) {
   return { ...back, unclear: false };
 }
 
+// Dec 30: a count in a warehouse other than Skustack (e.g. Default Warehouse at -20) brought to 0 or put back with
+// one AdjustPhysicalInventory (AdjustmentType 1 = add, 0 = subtract). Reads the warehouse back for up to ~40 s.
+async function whPhysical(env, sku, id) {
+  return ((await warehouseTotals(env, sku)).find((w) => String(w.id) === String(id)) || { physical: 0 }).physical;
+}
+async function adjustWhTo(env, sku, o, target, reason) {
+  const before = await whPhysical(env, sku, o.id);
+  if (before === target) return { ok: true, before, after: before, already: true };
+  const diff = target - before;
+  let error = null;
+  try {
+    await scPut(env, "/Inventory/AdjustPhysicalInventory", { WarehouseID: o.id, ProductID: sku, Qty: Math.abs(diff), AdjustmentType: diff > 0 ? 1 : 0, Reason: reason });
+  } catch (e) { error = e.message || String(e); }
+  let after = await whPhysical(env, sku, o.id);
+  for (let i = 0; i < 10 && after !== target && !(error && i >= 1) && !timeUp(); i++) { await sleep(4000); after = await whPhysical(env, sku, o.id); }
+  return { ok: after === target, before, after, error };
+}
+// Puts the other warehouses back to their saved counts. Only a warehouse still at 0 is changed; one that shows
+// its saved count already is left; anything else is reported for a fix by hand.
+async function putBackOthers(env, sku, others, reason) {
+  const out = { done: [], failed: [] };
+  for (const o of others || []) {
+    const now = await whPhysical(env, sku, o.id);
+    if (now === o.qty) { out.done.push(o); continue; }
+    if (now !== 0) { out.failed.push({ ...o, now }); continue; }
+    const a = await adjustWhTo(env, sku, o, o.qty, reason);
+    if (a.ok) out.done.push(o); else out.failed.push({ ...o, now: a.after, error: a.error });
+  }
+  return out;
+}
+const othersFailText = (f) => f.map((o) => `${o.name} should be ${o.qty}, shows ${o.now}`).join(", ");
+// Brings a source to 0 before it becomes a kit: its Skustack bins, then its count in any other warehouse. The
+// record is saved first, so a broken call still puts everything back on the next press. Returns a reply body.
+async function emptySourceForKit(env, r, emptyStep, state, tag) {
+  const others = emptyStep.others || [];
+  await recSet("zeroed", r.kit, { bins: emptyStep.bins, others, at: Date.now() }, state);
+  const undo = async (what) => {
+    const back = await putBackChecked(env, r.kit, emptyStep.bins, `Put back after a failed empty of ${r.kit} (${tag})`);
+    const bo = await putBackOthers(env, r.kit, others, `Put back after a failed empty of ${r.kit} (${tag})`);
+    if (back.failed.length || bo.failed.length)
+      return { saved: false, critical: true, error: `IMPORTANT: ${what} and ${r.kit} isn't back in full. Put back by hand: ${[back.failed.map((f) => `bin ${f.bin} should have ${f.qty}, shows ${f.now}`).join(", "), othersFailText(bo.failed)].filter(Boolean).join(", ")}.` };
+    await recDel("zeroed", r.kit, state);
+    return { saved: false, error: `${what}. Everything was put back; nothing was broken down or assembled.` };
+  };
+  for (const e of emptyStep.bins) {
+    const a = await adjustBinBy(env, r.kit, e.bin, -e.qty, `Emptied to set ${r.kit} up as a kit of ${r.part}; put back right after (${tag})`, 1);
+    if (a.error) return undo(`Couldn't empty ${r.kit} in bin ${e.bin}: ${a.error}`);
+  }
+  for (const o of others) {
+    const a = await adjustWhTo(env, r.kit, o, 0, `Brought to 0 to set ${r.kit} up as a kit of ${r.part}; ${o.qty} put back right after (${tag})`);
+    if (!a.ok) return undo(`Couldn't bring ${r.kit} to 0 in ${o.name} (it was ${o.qty}, now shows ${a.after})${a.error ? `: ${a.error}` : ""}`);
+  }
+  const parts = [emptyStep.bins.length && `took ${emptyStep.total} out of ${emptyStep.bins.map((e) => "bin " + e.bin).join(", ")}`, others.length && othersText(others, false)].filter(Boolean);
+  return { saved: false, continue: true, message: `To set ${r.kit}'s kit I ${parts.join("; ")}. It goes back right after.` };
+}
+
 // A source emptied to make it a kit: carry that on until its stock is back. null when nothing is in progress.
 // wantOf() gives the source's kit ({sku, perKit}) from the current plan.
 async function continueZeroed(env, sourceSku, body, state, reply, tag, wantOf) {
@@ -2793,10 +2868,12 @@ async function continueZeroed(env, sourceSku, body, state, reply, tag, wantOf) {
   if (zeroed && Array.isArray(zeroed.bins)) {
     const job = await recGet("kitjob", sourceSku, body);
     const want = job ? { kit: sourceSku, part: job.part, perKit: job.perKit } : null;
+    const others = Array.isArray(zeroed.others) ? zeroed.others : [];
     const finish = async (extra) => {
       const back = await putBackChecked(env, sourceSku, zeroed.bins, `Put back after setting ${sourceSku} up as a kit (${tag})`);
-      if (back.failed.length)
-        return reply({ saved: false, critical: true, error: `IMPORTANT: ${sourceSku} isn't back in full. Put back by hand: ${back.failed.map((f) => `bin ${f.bin} should have ${f.qty}, shows ${f.now}`).join(", ")}.`, putBack: back });
+      const bo = await putBackOthers(env, sourceSku, others, `Put back after setting ${sourceSku} up as a kit (${tag})`);
+      if (back.failed.length || bo.failed.length)
+        return reply({ saved: false, critical: true, error: `IMPORTANT: ${sourceSku} isn't back in full. Put back by hand: ${[back.failed.map((f) => `bin ${f.bin} should have ${f.qty}, shows ${f.now}`).join(", "), othersFailText(bo.failed)].filter(Boolean).join(", ")}.`, putBack: back });
       await recDel("zeroed", sourceSku, state);
       await recDel("kitjob", sourceSku, state);
       return reply({ ...extra, putBack: back });
@@ -2821,7 +2898,9 @@ async function continueZeroed(env, sourceSku, body, state, reply, tag, wantOf) {
       // Reserved units can leave available below 0. Dec 21: Skustack units still reserved for orders after the bins
       // were emptied (physical left, available 0 or below) don't hold up the kit either.
       const skW = String(assembleWarehouse(env));
-      const left = totals.filter((w) => !isSwapZeroWh(env, w) && (String(w.id) === skW ? w.available > 0 : (w.physical > 0 || w.available > 0)));
+      // Dec 30: a warehouse brought to 0 from another count (e.g. -20) waits until it reads 0, so it goes back exactly.
+      const left = totals.filter((w) => !isSwapZeroWh(env, w) && (String(w.id) === skW ? w.available > 0
+        : (w.physical > 0 || w.available > 0 || (others.some((o) => String(o.id) === String(w.id)) && w.physical !== 0))));
       if (!left.length) {
         const z = await emptyFinalForKit(env, sourceSku, body, state, reply, null, tag);
         if (z && !z.continue) return finish({ saved: false, error: `${z.error || "Couldn't empty " + sourceSku + " in FBA, FBA Interim or WFS."} Its Skustack stock was put back.` });
@@ -3458,14 +3537,12 @@ async function mixPlan(env, q) {
     if (kitToSet && !d) {
       stock = await sourceStock(env, sku);
       if (stock.problem) problems.push(stock.problem);
-      else if (stock.bins.length) steps.push({ step: "empty source", sku, bins: stock.bins, total: stock.total, warehouse: assembleWarehouse(env),
-        summary: `Take ${stock.total} ${sku} out of ${stock.bins.map((e) => "bin " + e.bin).join(", ")} to set its kit; put back right after.` });
+      else { const [take] = sourceStockSteps(env, sku, stock); if (take) steps.push(take); }
     }
     steps.push({ step: "source kit", sku, state: b.kitBridge ? "ready" : src.components.length ? "different" : "to set", current: src.components,
       want: unitsPer != null && b.bridge ? { sku: b.bridge.sku, perKit: unitsPer } : null,
       summary: b.kitBridge ? `${sku} is a kit of ${b.kitBridge.perKit} × ${b.kitBridge.sku}.` : unitsPer != null && b.bridge ? `Set ${sku} as a kit of ${unitsPer} × ${b.bridge.sku}.` : null });
-    if (stock && !stock.problem && stock.bins.length)
-      steps.push({ step: "put back source", sku, bins: stock.bins, total: stock.total, warehouse: assembleWarehouse(env), summary: `Put the ${stock.total} ${sku} back.` });
+    if (stock && !stock.problem) { const [, back] = sourceStockSteps(env, sku, stock); if (back) steps.push(back); }
     steps.push(d
       ? { step: "disassemble", sku, qty: d.qty, from: sku, unitsOut: d.units, into: bBin, done: true, summary: `Broke down ${d.qty} ${sku} into ${d.units} units of ${d.bridge} in bin ${bBin}.` }
       : { step: "disassemble", sku, qty: binQty, from: sku, unitsOut: units, into: bBin,
@@ -3617,19 +3694,7 @@ async function mixSetupStep(env, body) {
     if (!sk.want || !Number.isInteger(sk.want.perKit) || sk.want.perKit < 1) return reply({ saved: false, error: `Couldn't tell what ${sk.sku}'s kit should be.`, plan });
     const r = { kit: sk.sku, part: sk.want.sku, perKit: sk.want.perKit };
     const emptyStep = plan.steps.find((x) => x.step === "empty source" && x.sku === sk.sku);
-    if (emptyStep) {
-      await recSet("zeroed", r.kit, { bins: emptyStep.bins, at: Date.now() }, state);
-      for (const e of emptyStep.bins) {
-        const a = await adjustBinBy(env, r.kit, e.bin, -e.qty, `Emptied to set ${r.kit} up as a kit of ${r.part}; put back right after (${tag})`, 1);
-        if (a.error) {
-          const back = await putBackChecked(env, r.kit, emptyStep.bins, `Put back after a failed empty of ${r.kit} (${tag})`);
-          if (back.failed.length) return reply({ saved: false, critical: true, error: `IMPORTANT: emptying ${r.kit} failed part way and it isn't back in full. Put back by hand: ${back.failed.map((f) => `bin ${f.bin} should have ${f.qty}, shows ${f.now}`).join(", ")}.`, plan });
-          await recDel("zeroed", r.kit, state);
-          return reply({ saved: false, error: `Couldn't empty ${r.kit} in bin ${e.bin}: ${a.error}`, plan });
-        }
-      }
-      return reply({ saved: false, continue: true, message: `Took ${emptyStep.total} of ${r.kit} out of ${emptyStep.bins.map((e) => "bin " + e.bin).join(", ")} to set its kit. It goes back right after.`, plan });
-    }
+    if (emptyStep) return reply({ ...(await emptySourceForKit(env, r, emptyStep, state, tag)), plan });
     { const z = await emptyFinalForKit(env, r.kit, body, state, reply, plan, tag); if (z) return z; } // FBA, FBA Interim, WFS to 0
     const sent = await sendKit(env, r, false);
     if (sent.error) return reply({ saved: false, error: `Setting ${r.kit}: ${sent.error}`, plan });
@@ -4589,18 +4654,8 @@ async function setupStep(env, body) {
   const r = rows[0];
   const emptyStep = plan.steps.find((x) => x.step === "empty source");
   if (r.kit === plan.source.sku && emptyStep) {
-    // Sellercloud won't make a product with stock a kit: save what comes out first, then empty the bins.
-    await recSet("zeroed", r.kit, { bins: emptyStep.bins, at: Date.now() }, state);
-    for (const e of emptyStep.bins) {
-      const a = await adjustBinBy(env, r.kit, e.bin, -e.qty, `Emptied to set ${r.kit} up as a kit of ${r.part}; put back right after (${tag})`, 1);
-      if (a.error) {
-        const back = await putBackChecked(env, r.kit, emptyStep.bins, `Put back after a failed empty of ${r.kit} (${tag})`);
-        if (back.failed.length) return reply({ saved: false, critical: true, error: `IMPORTANT: emptying ${r.kit} failed part way and it isn't back in full. Put back by hand: ${back.failed.map((f) => `bin ${f.bin} should have ${f.qty}, shows ${f.now}`).join(", ")}.`, plan });
-        await recDel("zeroed", r.kit, state);
-        return reply({ saved: false, error: `Couldn't empty ${r.kit} in bin ${e.bin}: ${a.error}`, plan });
-      }
-    }
-    return reply({ saved: false, continue: true, message: `Took ${emptyStep.total} of ${r.kit} out of ${emptyStep.bins.map((e) => "bin " + e.bin).join(", ")} to set its kit. It goes back right after.`, plan });
+    // Sellercloud won't make a product with stock a kit: save what comes out first, then bring it to 0.
+    return reply({ ...(await emptySourceForKit(env, r, emptyStep, state, tag)), plan });
   }
   if (r.change) {
     const e = await editKitParts(env, r.kit, [{ sku: r.part, perKit: r.perKit }], `Recipe for this run (${tag})`);
