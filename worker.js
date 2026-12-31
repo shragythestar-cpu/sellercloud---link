@@ -2578,6 +2578,11 @@ function actionFor(st) {
   if (st.step === "empty source") return "zero";
   if (st.step === "put back source") return "restore";
   if (st.step === "disassemble") return st.done ? "skip" : st.qty > 0 ? "disassemble" : "skip";
+  // Combine runs (45 / 60 count): a pack broken into single pieces, the warehouse listing's recipe swapped to
+  // qty produced × the FBA SKU, and the listing broken down into them.
+  if (st.step === "break pack") return st.done ? "skip" : st.qty > 0 ? "break" : "skip";
+  if (st.step === "divide kit") return st.done ? "skip" : "swap";
+  if (st.step === "divide") return st.done ? "skip" : "divide";
   return st.step; // disassemble / assemble
 }
 // New 0.1 SKU: the source name without its size + " 0.1oz", the style already in the catalog, at most 50 characters.
@@ -2948,7 +2953,7 @@ async function withRunPer(body) {
 // removed once at the end. One run, one set of records under the main card; every card of the run is locked to it.
 // Only through the background run (POST /assemble/job); /assemble/plan shows it.
 const SPLIT_MAX = 6;
-const SPLIT_FEATURES = { splitOutputs: true, maxOutputs: SPLIT_MAX, asIs: true, asIsPer: true, asIsSplit: true, asIsMix: true, asIsMixSplit: true };
+const SPLIT_FEATURES = { splitOutputs: true, maxOutputs: SPLIT_MAX, asIs: true, asIsPer: true, asIsSplit: true, asIsMix: true, asIsMixSplit: true, combine: true };
 // The run's outputs, checked and in a fixed form, or null when the body has none.
 function splitOutputs(env, body) {
   let raw = body?.outputs;
@@ -3307,6 +3312,24 @@ function typesParam(v) {
   return out;
 }
 const isMix = (q) => listParam(q?.sources).length >= 2;
+// Dec 31 (Shragy, 60 count card: "take everything and assemble it to a warhouse listing that will have everyhting and
+// then take that one and make a kit devided by qty produced" / "it has to be broken down to the smallest possible" /
+// "yes build it but that is only fro 60 count and 45 count"). The Hub sends combine=1 only for 45 and 60 count cards.
+// Break down (weighed to 0.1, packs to single pieces, the rest whole), combine everything into ONE of the final
+// (the warehouse listing), then divide that one into qty produced of the FBA SKU. Every other mix runs as before.
+const isCombine = (q) => isMix(q) && !isAsIs(q) && /^(1|yes|true)$/i.test(String(q?.combine ?? "").trim());
+// Combine runs only: a product with no type picked. null = weighed the usual way (already a kit of its 0.1 product,
+// bulk / by the pound, or a whole size of 8 oz or more in its name); "pack" = a kit of other products (broken into
+// them); else "piece" (used whole, like a bag of chips).
+function combineDefault(sku, src) {
+  const comps = src.components || [];
+  if (comps.length === 1 && (isBridgeName(comps[0].sku) || isBridgeName(comps[0].name))) return null;
+  if (comps.length) return "pack";
+  const k = sourceKind(sku, src.name);
+  if (k.type === "lb") return null;
+  if (k.type === "oz" && k.ozPer >= 8) return null;
+  return "piece";
+}
 // What one unit of a source weighs: { type: "lb"|"oz"|"unknown", from, unitsPer (0.1 units in one), ozPer, size }.
 function sourceKind(sku, name, given) {
   const t = `${sku} ${name || ""}`;
@@ -3360,7 +3383,14 @@ async function withMixRun(q) {
   if (!run) return q;
   const dis = {};
   for (const s of run.sources || []) { const d = await readRec("disrec", mixKey(itemId, s.sku)); if (d) dis[s.sku.toLowerCase()] = d; }
-  return { ...q, mixRun: run, mixDis: dis };
+  if (!run.combine) return { ...q, mixRun: run, mixDis: dis };
+  // Combine runs: each pack's break-down, whether the warehouse listing was put together, and the divide.
+  const pack = {};
+  for (const p of run.packs || []) { const d = await readRec("disrec", mixKey(itemId, "pack:" + p.sku)); if (d) pack[p.sku.toLowerCase()] = d; }
+  const asm = await durable.match(doneKey(itemId)).catch(() => null);
+  let asmRec = null; try { asmRec = asm ? JSON.parse(await asm.text()) : null; } catch { asmRec = null; }
+  return { ...q, mixRun: run, mixDis: dis, mixPack: pack, mixAsm: !!(asmRec && asmRec.confirmed !== false && !asmRec.recipeUsed),
+    mixDiv: { kit: !!(await readRec("divkit", itemId)), done: !!(await readRec("disrec", mixKey(itemId, "divide"))) } };
 }
 
 // As is for a multi-product kit (Shragy, Dec 7: "Yes, build it", one of each product per kit). The final is a kit of
@@ -3474,11 +3504,22 @@ async function mixPlan(env, q) {
   if (isAsIs(q)) return mixAsIsPlan(env, q, skus, finalSku, fromBin, produced);
   const maxPct = Math.max(1, Number(q.maxDiffPct) || Number(env.PRODUCE_MAX_DIFF_PCT || 10) || 10);
   const run = q.mixRun || null, dis = q.mixDis || {};
+  const combine = isCombine(q), fba = String(q.divideInto || "").trim(), packDis = q.mixPack || {}, defaulted = new Set();
   // A piece product stays in the From bin, so with one in the mix the weighed products break down into the From bin
   // too and the one assembly runs from there (an assembly takes all its parts from one bin).
   const isPiece = (sku) => /^(piece|pieces|pc|pcs)$/i.test(types[sku.toLowerCase()] || "");
+  const isPack = (sku) => combine && /^packs?$/i.test(types[sku.toLowerCase()] || "");
   const hasPiece = skus.some(isPiece);
-  const bBin = run?.bridgeBin || (hasPiece && fromBin ? fromBin : bridgeBinName(env));
+  // A combine run always breaks down and combines inside the From bin.
+  const bBin = run?.bridgeBin || ((combine || hasPiece) && fromBin ? fromBin : bridgeBinName(env));
+  // Combine runs (often 40-60 products): every product's kit and bins are read up front, a few at a time.
+  const pre = new Map();
+  if (combine) await pool(skus, 4, async (sku) => {
+    const def = await kitDefinition(env, sku);
+    pre.set(sku.toLowerCase(), { def, bins: def.exists && fromBin ? await productBins(env, sku) : null });
+  });
+  const defOf = async (sku) => pre.get(sku.toLowerCase())?.def || kitDefinition(env, sku);
+  const binsOf = async (sku) => pre.get(sku.toLowerCase())?.bins || productBins(env, sku);
   const savedPer = new Map((run?.parts || []).map((p) => [p.sku.toLowerCase(), p]));
   const problems = [], steps = [], sources = [], unknownTypes = [];
   if (!fromBin) problems.push("Pick the From bin.");
@@ -3488,20 +3529,50 @@ async function mixPlan(env, q) {
   else if (final.sellercloudSaid && !/is not a kit/i.test(final.sellercloudSaid)) problems.push(`Couldn't read ${finalSku}'s kit parts from Sellercloud (${final.sellercloudSaid}). Try again in a minute.`);
   const finalSize = sizeTyped(q.finalSize) || sizeFromName(finalSku) || sizeFromName(final.name);
   const allPiece = skus.every(isPiece);
-  if (!finalSize && !allPiece) problems.push(`Size not clear for ${finalSku}. Enter the size${hasPiece ? " (only what the weighed products add per kit)" : ""}.`);
+  let fbaDef = null;
+  if (combine) {
+    if (!fba) problems.push("Pick the FBA final SKU to divide into.");
+    else if (fba.toLowerCase() === finalSku.toLowerCase() || skus.some((x) => x.toLowerCase() === fba.toLowerCase()))
+      problems.push(`${fba} can't be the warehouse listing or one of the products.`);
+    else {
+      try { fbaDef = await kitDefinition(env, fba, { final: true }); } catch (e) { if (e.busy) throw e; problems.push(e.message || String(e)); }
+      if (fbaDef && !fbaDef.exists) problems.push(`${fba} isn't a product in Sellercloud.`);
+    }
+  }
+  if (!combine && !finalSize && !allPiece) problems.push(`Size not clear for ${finalSku}. Enter the size${hasPiece ? " (only what the weighed products add per kit)" : ""}.`);
 
   for (const sku of skus) {
-    const src = await kitDefinition(env, sku);
+    const src = await defOf(sku);
     if (!src.exists) { problems.push(`No product with SKU ${sku} in Sellercloud.`); sources.push({ sku, exists: false, type: isPiece(sku) ? "piece" : "unknown" }); continue; }
     if (src.sellercloudSaid && !/is not a kit/i.test(src.sellercloudSaid)) problems.push(`Couldn't read ${sku}'s kit parts from Sellercloud (${src.sellercloudSaid}). Try again in a minute.`);
+    if (combine && !types[sku.toLowerCase()]) { const dt = combineDefault(sku, src); if (dt) { types[sku.toLowerCase()] = dt; defaulted.add(sku.toLowerCase()); } }
+    if (isPack(sku)) {
+      // Combine only: a pack (a kit of other products, like Nutri Grain 8ct of 8 single bars) is broken into its
+      // products inside the From bin, and those single pieces go into the warehouse listing.
+      const comps = src.components || [];
+      if (!comps.length) problems.push(`${sku} isn't a kit in Sellercloud, so it can't be broken into single pieces. Pick piece, lb or oz for it.`);
+      else if (comps.some((c) => isBridgeName(c.sku) || isBridgeName(c.name))) problems.push(`${sku} is a kit of its 0.1 product. Pick lb or oz to weigh it instead.`);
+      const pd = packDis[sku.toLowerCase()], rq = run?.packs?.find((x) => x.sku.toLowerCase() === sku.toLowerCase());
+      let binQty = pd ? pd.qty : rq ? rq.qty : null;
+      if (binQty == null && fromBin) binQty = ((await binsOf(sku)).bins.find((x) => x.bin.toLowerCase() === fromBin.toLowerCase()) || {}).qty || 0;
+      if (fromBin && !pd && !rq && !(binQty > 0)) problems.push(`Bin ${fromBin} has no ${sku}.`);
+      const parts = comps.map((c) => ({ sku: c.sku, name: c.name, perKit: c.perKit, units: binQty != null ? binQty * c.perKit : null }));
+      sources.push({ sku, name: src.name, exists: true, type: "pack", typeFrom: defaulted.has(sku.toLowerCase()) ? "default" : "picked", size: null, unitsPer: null,
+        bridge: null, bridgeState: "not needed (pack)", binQty, units: binQty, weightOz: null, brokenDown: !!pd, pack: true, components: parts });
+      steps.push({ step: "break pack", sku, qty: binQty, from: sku, into: fromBin || null, parts, done: !!pd,
+        summary: binQty > 0 && parts.length ? `${pd ? "Broke" : "Break"} down ${binQty} ${sku} in bin ${fromBin} into ${parts.map((c) => `${c.units} ${c.sku}`).join(" + ")}.` : null });
+      continue;
+    }
     if (isPiece(sku)) {
       // Piece: goes into the kit as itself, whole units from the From bin. No 0.1 product, no break-down, not weighed.
-      const sp = savedPer.get(sku.toLowerCase());
+      const sp = combine ? null : savedPer.get(sku.toLowerCase());
+      const pq = combine ? run?.pieceQty?.[sku.toLowerCase()] : null;
       let binQty = null;
       if (sp) binQty = sp.units;
-      else if (fromBin) binQty = ((await productBins(env, sku)).bins.find((x) => x.bin.toLowerCase() === fromBin.toLowerCase()) || {}).qty || 0;
-      if (fromBin && !sp && !(binQty > 0)) problems.push(`Bin ${fromBin} has no ${sku}.`);
-      sources.push({ sku, name: src.name, exists: true, type: "piece", typeFrom: "picked", size: null, unitsPer: 1, bridge: null,
+      else if (pq != null) binQty = pq;
+      else if (fromBin) binQty = ((await binsOf(sku)).bins.find((x) => x.bin.toLowerCase() === fromBin.toLowerCase()) || {}).qty || 0;
+      if (fromBin && !sp && pq == null && !(binQty > 0)) problems.push(`Bin ${fromBin} has no ${sku}.`);
+      sources.push({ sku, name: src.name, exists: true, type: "piece", typeFrom: defaulted.has(sku.toLowerCase()) ? "default" : "picked", size: null, unitsPer: 1, bridge: null,
         bridgeState: "not needed (piece)", binQty, units: binQty, weightOz: null, brokenDown: false, piece: true });
       continue;
     }
@@ -3523,7 +3594,7 @@ async function mixPlan(env, q) {
     // This run's units: its saved break-down once it has run, else what's in the From bin now.
     const d = dis[sku.toLowerCase()];
     let binQty = null;
-    if (fromBin) binQty = ((await productBins(env, sku)).bins.find((x) => x.bin.toLowerCase() === fromBin.toLowerCase()) || {}).qty || 0;
+    if (fromBin) binQty = ((await binsOf(sku)).bins.find((x) => x.bin.toLowerCase() === fromBin.toLowerCase()) || {}).qty || 0;
     if (fromBin && !d && !(binQty > 0)) problems.push(`Bin ${fromBin} has no ${sku}.`);
     const qty = d ? d.qty : binQty;
     const units = d ? d.units : qty != null && unitsPer != null ? qty * unitsPer : null;
@@ -3550,13 +3621,13 @@ async function mixPlan(env, q) {
   }
 
   // Weight check: in = this run's weighed sources (piece products left out), out = final size × qty produced.
-  const weighed = sources.filter((x) => !x.piece);
+  const weighed = sources.filter((x) => !x.piece && !x.pack);
   const known = weighed.every((x) => x.weightOz != null) && sources.every((x) => !x.piece || x.units != null);
   const inOz = known && weighed.length ? round3(weighed.reduce((t, x) => t + x.weightOz, 0)) : null;
   const outOz = finalSize && weighed.length ? round3(finalSize.oz * produced) : null;
   const diffPct = inOz != null && outOz ? Math.round(Math.abs(inOz - outOz) / outOz * 1000) / 10 : null;
   const weight = { inOz, outOz, inLb: inOz != null ? round3(inOz / 16) : null, outLb: outOz != null ? round3(outOz / 16) : null, diffPct, maxPct, ok: (diffPct != null && diffPct <= maxPct) || (known && !weighed.length) };
-  if (diffPct != null && diffPct > maxPct)
+  if (!combine && diffPct != null && diffPct > maxPct)
     problems.push(`The weight doesn't add up: ${weight.inLb} lb goes in (${weighed.map((x) => `${x.sku} ${round3(x.weightOz / 16)} lb`).join(", ")}), but ${produced} × ${finalSize.text} is ${weight.outLb} lb, ${diffPct}% off.${hasPiece ? " Piece products aren't weighed, so the size is only what the weighed products add per kit." : ""} More than ${maxPct}% off blocks. Check the qty produced and the bins.`);
 
   // One recipe line per 0.1 product (two sources with the same 0.1 product share a line).
@@ -3566,47 +3637,75 @@ async function mixPlan(env, q) {
     const e = byBridge.get(k) || { sku: x.bridge.sku, units: 0, sources: [] };
     e.units += x.units; e.sources.push(x.sku); byBridge.set(k, e);
   }
-  const parts = [...byBridge.values()].map((e) => {
+  const parts = combine ? [] : [...byBridge.values()].map((e) => {
     const sp = savedPer.get(e.sku.toLowerCase());
     const perKit = sp ? sp.perKit : Math.floor(e.units / produced);
     const leftover = sp ? sp.leftover : e.units - perKit * produced;
     return { sku: e.sku, sources: e.sources, units: sp ? sp.units : e.units, perKit, leftover };
   });
   // Piece products: one recipe line each, per kit = bin qty ÷ qty produced rounded down; what's left stays in the bin.
-  for (const x of sources) if (x.piece && x.units != null) {
+  if (!combine) for (const x of sources) if (x.piece && x.units != null) {
     const sp = savedPer.get(x.sku.toLowerCase());
     const perKit = sp ? sp.perKit : Math.floor(x.units / produced);
     parts.push({ sku: x.sku, sources: [x.sku], units: sp ? sp.units : x.units, perKit, leftover: sp ? sp.leftover : x.units - perKit * produced, piece: true });
   }
-  for (const pt of parts) if (!(pt.perKit >= 1)) problems.push(`${pt.units} ${pt.piece ? "" : "units of "}${pt.sku} aren't enough for ${produced} kits.`);
-  const allParts = known && weighed.every((x) => x.bridge) && parts.length > 0;
+  if (combine) {
+    // The warehouse listing is ONE kit of everything: every 0.1 product, piece and pack piece at its whole count.
+    const pm = new Map();
+    const add = (sku, units, from, piece) => {
+      const k = sku.toLowerCase(), e = pm.get(k) || { sku, units: 0, sources: [], piece };
+      e.units += units; if (!e.sources.includes(from)) e.sources.push(from); pm.set(k, e);
+    };
+    for (const x of sources) {
+      if (x.bridge && x.units != null) add(x.bridge.sku, x.units, x.sku, false);
+      else if (x.piece && x.units != null) add(x.sku, x.units, x.sku, true);
+      else if (x.pack && x.units != null) for (const c of x.components) add(c.sku, c.units, x.sku, true);
+    }
+    for (const e of pm.values()) {
+      const sp = savedPer.get(e.sku.toLowerCase()), units = sp ? sp.units : e.units;
+      parts.push({ sku: e.sku, sources: e.sources, units, perKit: units, leftover: 0, ...(e.piece ? { piece: true } : {}) });
+    }
+  } else for (const pt of parts) if (!(pt.perKit >= 1)) problems.push(`${pt.units} ${pt.piece ? "" : "units of "}${pt.sku} aren't enough for ${produced} kits.`);
+  const allParts = known && weighed.every((x) => x.bridge) && sources.every((x) => !x.pack || x.units != null) && parts.length > 0;
 
   // The final's recipe: one line per 0.1 product at this run's real per kit.
   const fc = final.components || [];
   const want = allParts ? parts.map((pt) => ({ sku: pt.sku, perKit: pt.perKit })) : null;
   const sameSet = want && fc.length === want.length && want.every((w) => fc.some((c) => c.sku.toLowerCase() === w.sku.toLowerCase()));
-  const fState = !want ? (fc.length ? "different" : "to set") : sameSet
+  const fState = combine && q.mixAsm ? "ready" : !want ? (fc.length ? "different" : "to set") : sameSet
     ? (want.every((w) => fc.find((c) => c.sku.toLowerCase() === w.sku.toLowerCase()).perKit === w.perKit) ? "ready" : "to change")
     : fc.length ? "to swap" : "to set";
   const recipeText = (list) => list.map((w) => `${w.perKit} ${w.sku}`).join(" + ");
   const moves = fState === "to change" || fState === "to swap";
   steps.push({ step: "final kit", sku: finalSku, state: fState, current: fc, want: want ? { parts: want } : null, size: finalSize,
     recipeFrom: moves ? fc.map((c) => ({ sku: c.sku, perKit: c.perKit })) : null, recipeTo: moves ? want : null,
-    summary: !want ? null : fState === "ready" ? `Kit recipe already ${recipeText(want)} per kit.`
+    summary: combine && q.mixAsm ? `${finalSku} was put together with everything.` : !want ? null : fState === "ready" ? `Kit recipe already ${recipeText(want)} per kit.`
       : fState === "to change" ? `Set kit recipe ${recipeText(fc)} → ${recipeText(want)} per kit.`
       : fState === "to swap" ? `Swap kit recipe ${recipeText(fc)} → ${recipeText(want)} per kit.`
       : fState === "to set" ? `Set the kit recipe to ${recipeText(want)} per kit.` : null });
-  steps.push({ step: "assemble", sku: finalSku, qty: produced, fromBin: bBin, parts: allParts ? parts : null,
+  if (combine) {
+    const toBin = String(q.toBin || "").trim();
+    const total = parts.reduce((t, pt) => t + (pt.units || 0), 0);
+    steps.push({ step: "assemble", sku: finalSku, qty: 1, fromBin: bBin, toBin: bBin, parts: allParts ? parts : null, done: !!q.mixAsm,
+      summary: allParts ? `Put everything together into 1 × ${finalSku} in bin ${bBin}: all ${total.toLocaleString("en-US")} units of the ${parts.length} parts, nothing left over.` : null });
+    const div = q.mixDiv || {};
+    steps.push({ step: "divide kit", sku: finalSku, state: div.kit ? "ready" : "to swap", done: !!div.kit,
+      recipeFrom: allParts ? want : null, recipeTo: fba ? [{ sku: fba, perKit: produced }] : null,
+      summary: fba ? `${div.kit ? "Changed" : "Change"} ${finalSku}'s recipe to ${produced} × ${fba} (the 1 ${finalSku} is taken out of its bin and put back).` : null });
+    steps.push({ step: "divide", sku: finalSku, qty: 1, into: fba || null, unitsOut: produced, toBin: toBin || null, done: !!div.done,
+      summary: fba ? `${div.done ? "Broke" : "Break"} down the 1 ${finalSku} into ${produced} × ${fba}${toBin ? ` in bin ${toBin}` : ""}.` : null });
+  } else steps.push({ step: "assemble", sku: finalSku, qty: produced, fromBin: bBin, parts: allParts ? parts : null,
     summary: allParts ? `${produced} kits × (${recipeText(parts)}), one assembly from bin ${bBin}.` : null });
-  for (const pt of parts) if (pt.leftover > 0 && !pt.piece)
+  if (!combine) for (const pt of parts) if (pt.leftover > 0 && !pt.piece)
     steps.push({ step: "empty leftover", sku: pt.sku, bin: bBin, qty: pt.leftover,
       summary: `Remove this run's ${pt.leftover} leftover ${pt.sku} from bin ${bBin} after assembling (adjustment, reason names the run); other stock in the bin stays.` });
 
-  if (produced > assembleMax(env)) problems.push(`At most ${assembleMax(env)} kit${assembleMax(env) === 1 ? "" : "s"} per press for now.`);
+  if (!combine && produced > assembleMax(env)) problems.push(`At most ${assembleMax(env)} kit${assembleMax(env) === 1 ? "" : "s"} per press for now.`);
   for (const st of steps) st.action = actionFor(st);
   return { mode: "mix", source: null, sources, final: { sku: finalSku, name: final.name, size: finalSize }, parts, recipe: want,
     weight, unknownTypes, perFinal: null, fromBin: fromBin || null, bridgeBin: bBin, hasPiece, produced, steps, problems,
-    ok: problems.length === 0 && unknownTypes.length === 0, assemblyOn: assembleOn(env), maxQty: assembleMax(env) };
+    ok: problems.length === 0 && unknownTypes.length === 0, assemblyOn: assembleOn(env), maxQty: assembleMax(env),
+    ...(combine ? { combine: true, fba: fbaDef?.exists ? { sku: fba, name: fbaDef.name, isKit: !!fbaDef.isKit } : fba ? { sku: fba, name: null, isKit: false } : null, boxes: produced } : {}) };
 }
 
 // Several kit lines in one Kits import (the final's recipe). { jobId } or { error }.
@@ -3735,6 +3834,7 @@ async function mixSetupStep(env, body) {
 async function mixProduce(env, body) {
   if (!assembleOn(env)) throw new HttpError(403, "Kit assembly is switched off. It turns on once ASSEMBLE_ENABLED is set to yes.");
   if (!RUN_KV) throw needKv();
+  if (isCombine(body)) return combineProduce(env, body);
   const skus = listParam(body.sources);
   for (const sku of skus) if (await durable.match(lockKey("zeroed", sku)))
     return { done: false, status: "failed", message: `${sku} was emptied for its kit setup and not put back yet. Press Run on the setup again first.` };
@@ -3871,6 +3971,241 @@ async function mixProduce(env, body) {
     breakdowns, removed, parts: run.parts };
 }
 
+// ---- Combine run (Dec 31, 45 and 60 count cards only; see isCombine). Produce, one call at a time, each step once:
+// 1. each pack broken into its single pieces inside the From bin, 2. each weighed product broken into 0.1 units in the
+// From bin, 3. ONE assembly of 1 × the warehouse listing (the final) in the From bin with everything on the card,
+// 4. the listing's recipe swapped to qty produced × the FBA SKU (its 1 unit taken out of the bin and put back, as for
+// any recipe swap), 5. the 1 listing broken down into qty produced × the FBA SKU in the To bin. Every step keeps a
+// record first, so a stop part way carries on from where it was and never does a step twice. Once the run record
+// exists, the plan isn't read again (a 60-product plan is many Sellercloud calls).
+async function combineProduce(env, body) {
+  const itemId = String(body.itemId || "").trim();
+  if (!itemId) throw new HttpError(400, "itemId (the monday item) is needed so a production only runs once.");
+  const fromBin = await realBin(env, binName(body.fromBin), "From"), toBin = await realBin(env, binName(body.toBin), "To");
+  const tag = `monday item ${itemId}`;
+  let run = await readRec("mixrun", itemId);
+  const asmState = await confirmAsm(env, itemId);
+  if (asmState.state === "pending") return { done: false, continue: true, status: "assemble not confirmed", message: asmState.message };
+  if (asmState.state === "bad") return { done: false, status: "partly changed", message: asmState.message };
+  const assembled = asmState.state === "confirmed";
+  const W = run?.final || String(body.final || "").trim();
+  // Stock taken out for a setup that isn't back yet stops the run (the listing's own divide swap is handled below).
+  for (const sku of listParam(body.sources)) if (await durable.match(lockKey("zeroed", sku)))
+    return { done: false, status: "failed", message: `${sku} was emptied for its kit setup and not put back yet. Press Run on the setup again first.` };
+  for (const k of [...new Set([W, run?.fba || body.divideInto, ...listParam(body.sources)].map((x) => String(x || "").trim()).filter(Boolean))])
+    if (!(assembled && k.toLowerCase() === W.toLowerCase()) && (await durable.match(lockKey("swapsk", k))))
+      return { done: false, status: "failed", message: `${k} was taken out of its bins to set its recipe and isn't back yet. Press Assemble again first.` };
+  if (!run) {
+    if (assembled) return { done: false, status: "no break-down record", message: `${W} was put together for this item, but there's no record of the run. Check Sellercloud, then clear and run again.` };
+    const plan = await mixPlan(env, await withMixRun({ ...body, fromBin, toBin }));
+    const notReady = plan.steps.filter((s) => ["create", "set", "stop"].includes(s.action));
+    if (notReady.length) throw new HttpError(409, "Set up the 0.1 products and kits first.");
+    if (!plan.ok) throw new HttpError(409, [...plan.problems, ...(plan.unknownTypes.length ? [`Pick bulk by lb or oz for ${plan.unknownTypes.join(", ")}.`] : [])].join(" "));
+    if (!plan.fba?.sku) throw new HttpError(409, "Pick the FBA final SKU to divide into.");
+    run = { combine: true, produced: 1, boxes: plan.produced, fba: plan.fba.sku, fbaKit: !!plan.fba.isKit, final: plan.final.sku, at: Date.now(), bridgeBin: plan.bridgeBin,
+      sources: plan.sources.filter((x) => x.bridge && !x.piece && !x.pack).map((x) => ({ sku: x.sku, bridge: x.bridge.sku, qty: x.binQty, unitsPer: x.unitsPer, units: x.units })),
+      packs: plan.sources.filter((x) => x.pack).map((x) => ({ sku: x.sku, qty: x.binQty, parts: x.components.map((c) => ({ sku: c.sku, perKit: c.perKit })) })),
+      pieceQty: Object.fromEntries(plan.sources.filter((x) => x.piece).map((x) => [x.sku.toLowerCase(), x.binQty])),
+      parts: plan.parts.map((pt) => ({ sku: pt.sku, units: pt.units, perKit: pt.perKit, leftover: 0, sources: pt.sources, ...(pt.piece ? { piece: true } : {}) })) };
+    await putRec("mixrun", itemId, run);
+  }
+  const bBin = await realBin(env, run.bridgeBin || fromBin, "0.1");
+  const breakdowns = [];
+  if (!assembled) {
+    // 1. Packs into single pieces, inside the From bin.
+    for (const p of run.packs || []) {
+      const dKey = mixKey(itemId, "pack:" + p.sku);
+      const rec = await readRec("disrec", dKey);
+      if (rec) {
+        const srcNow = await binQtyOf(env, p.sku, fromBin);
+        if (!(rec.srcBefore - srcNow >= rec.qty))
+          return { done: false, continue: true, status: "waiting", message: `Sellercloud still shows ${srcNow} of ${p.sku} in bin ${fromBin} after breaking down ${rec.qty}. Waiting for it.`, breakdowns };
+        continue;
+      }
+      if (await isLocked("disassembled", dKey))
+        return { done: false, status: "no break-down record", message: `${p.sku} was sent to be broken down without a record, so I stopped. Check Sellercloud, then clear and run again.` };
+      if (timeUp()) return { done: false, continue: true, status: "breaking down", message: `Broke down ${breakdowns.length} so far. Carrying on.`, breakdowns };
+      const before = { src: await binQtyOf(env, p.sku, fromBin), parts: {} };
+      for (const c of p.parts) before.parts[c.sku] = await binQtyOf(env, c.sku, fromBin);
+      if (before.src < p.qty) return { done: false, status: "numbers off", message: `Bin ${fromBin} now has ${before.src} of ${p.sku}, not the ${p.qty} this run was planned with. Nothing more was broken down. Check Sellercloud, then clear and run again.`, breakdowns };
+      await putRec("disrec", dKey, { qty: p.qty, parts: p.parts, fromBin, srcBefore: before.src, partsBefore: before.parts, at: Date.now() });
+      await lock("disassembled", dKey, 0);
+      await lock("disassembled", itemId, 0);
+      let err = null;
+      try {
+        await soapCall(env, SOAP_DISASSEMBLE,
+          `<KitParentProductID>${xmlEsc(p.sku)}</KitParentProductID>` +
+          `<QtyToDisAssemble>${p.qty}</QtyToDisAssemble>` +
+          `<DisAssembleIntoWarehouseID>${assembleWarehouse(env)}</DisAssembleIntoWarehouseID>` +
+          `<DestinationBinName>${xmlEsc(fromBin)}</DestinationBinName>` +
+          `<OriginalBinName>${xmlEsc(fromBin)}</OriginalBinName>` +
+          (await expiryXml(env, SOAP_DISASSEMBLE)));
+      } catch (e) { err = e.message || String(e); }
+      let after, moved = false, nothing = true;
+      for (let i = 0; i < 16; i++) {
+        after = { src: await binQtyOf(env, p.sku, fromBin), parts: {} };
+        for (const c of p.parts) after.parts[c.sku] = await binQtyOf(env, c.sku, fromBin);
+        moved = before.src - after.src === p.qty && p.parts.every((c) => after.parts[c.sku] - before.parts[c.sku] === p.qty * c.perKit);
+        nothing = before.src === after.src && p.parts.every((c) => after.parts[c.sku] === before.parts[c.sku]);
+        if (moved || (err && i >= 1) || timeUp()) break;
+        await sleep(4000);
+      }
+      breakdowns.push({ sku: p.sku, qty: p.qty, pack: true, srcBefore: before.src, srcAfter: after.src, error: err });
+      if (!moved) return { done: false, continue: !(nothing && err), status: nothing && err ? "pack break-down failed" : "pack break-down not confirmed",
+        message: nothing && err ? `${p.sku} not broken down. ${err}` : `Sellercloud hasn't shown ${p.sku} broken into single pieces in bin ${fromBin} yet. Carrying on from this run's records once it does.`, breakdowns };
+    }
+    // 2. Weighed products into 0.1 units, inside the From bin (same as any mix).
+    for (const s of run.sources) {
+      const dKey = mixKey(itemId, s.sku);
+      const rec = await readRec("disrec", dKey);
+      if (rec) {
+        const srcNow = await binQtyOf(env, s.sku, fromBin);
+        if (!(rec.srcBefore - srcNow >= rec.qty))
+          return { done: false, continue: true, status: "waiting", message: `Sellercloud still shows ${srcNow} of ${s.sku} in bin ${fromBin} after the break-down of ${rec.qty}. Waiting for it.`, breakdowns };
+        continue;
+      }
+      if (await isLocked("disassembled", dKey))
+        return { done: false, status: "no break-down record", message: `${s.sku} was sent for break-down without a record of its 0.1 units, so I stopped. Check Sellercloud, then clear and run again.` };
+      if (timeUp()) return { done: false, continue: true, status: "breaking down", message: `Broke down ${breakdowns.length} so far. Carrying on.`, breakdowns };
+      const base = mixKey(itemId, "base:" + s.bridge);
+      if (!(await readRec("brbase", base))) await putRec("brbase", base, { qty: await binQtyOf(env, s.bridge, bBin), at: Date.now() });
+      const before = { src: await binQtyOf(env, s.sku, fromBin), br: await binQtyOf(env, s.bridge, bBin) };
+      if (before.src < s.qty) return { done: false, status: "numbers off", message: `Bin ${fromBin} now has ${before.src} of ${s.sku}, not the ${s.qty} this run was planned with. Nothing more was broken down. Check Sellercloud, then clear and run again.`, breakdowns };
+      await putRec("disrec", dKey, { qty: s.qty, units: s.qty * s.unitsPer, bridge: s.bridge, bin: bBin, fromBin, srcBefore: before.src, bridgeBefore: before.br, at: Date.now() });
+      await lock("disassembled", dKey, 0);
+      await lock("disassembled", itemId, 0);
+      let err = null;
+      try {
+        await soapCall(env, SOAP_DISASSEMBLE,
+          `<KitParentProductID>${xmlEsc(s.sku)}</KitParentProductID>` +
+          `<QtyToDisAssemble>${s.qty}</QtyToDisAssemble>` +
+          `<DisAssembleIntoWarehouseID>${assembleWarehouse(env)}</DisAssembleIntoWarehouseID>` +
+          `<DestinationBinName>${xmlEsc(bBin)}</DestinationBinName>` +
+          `<OriginalBinName>${xmlEsc(fromBin)}</OriginalBinName>` +
+          (await expiryXml(env, SOAP_DISASSEMBLE)));
+      } catch (e) { err = e.message || String(e); }
+      let after, moved = false, nothing = true;
+      for (let i = 0; i < 16; i++) {
+        after = { src: await binQtyOf(env, s.sku, fromBin), br: await binQtyOf(env, s.bridge, bBin) };
+        moved = before.src - after.src === s.qty && after.br - before.br === s.qty * s.unitsPer;
+        nothing = before.src === after.src && before.br === after.br;
+        if (moved || (err && i >= 1) || timeUp()) break;
+        await sleep(4000);
+      }
+      breakdowns.push({ sku: s.sku, qty: s.qty, units: s.qty * s.unitsPer, srcBefore: before.src, srcAfter: after.src, bridgeBefore: before.br, bridgeAfter: after.br, error: err });
+      if (!moved) return { done: false, continue: !(nothing && err), status: nothing && err ? "disassemble failed" : "disassemble not confirmed",
+        message: nothing && err ? `${s.sku} not broken down. ${err}` : `Sellercloud hasn't shown the break-down of ${s.sku} in bin ${bBin} yet. Carrying on from this run's records once it does.`, breakdowns };
+    }
+    // 3. Every part of this run in the bin, then ONE assembly of 1 × the warehouse listing, staying in the From bin.
+    for (const pt of run.parts) {
+      let base = 0;
+      if (!pt.piece) {
+        const b = await readRec("brbase", mixKey(itemId, "base:" + pt.sku));
+        if (!b) return { done: false, status: "no break-down record", message: `There's no record of what bin ${bBin} held of ${pt.sku} before this run, so I didn't put the listing together. Check Sellercloud, then clear and run again.`, breakdowns };
+        base = b.qty;
+      }
+      let inBin = await binQtyOf(env, pt.sku, bBin);
+      for (let j = 0; j < 10 && inBin - base < pt.units && !timeUp(); j++) { await sleep(3000); inBin = await binQtyOf(env, pt.sku, bBin); }
+      if (inBin - base < pt.units)
+        return { done: false, continue: true, status: "waiting for parts", message: `Waiting for Sellercloud to show ${pt.units} ${pt.sku} in bin ${bBin} for this run (shows ${Math.max(0, inBin - base)}).`, breakdowns };
+    }
+    const ind = await ensureIndependent(env, W, tag);
+    if (!ind.ok) return { done: false, status: ind.critical ? "kit not put back" : "kit not independent", message: ind.error, breakdowns };
+    const asm = await assembleKit(env, { sku: W, qty: 1, itemId, fromBin: bBin, toBin: bBin,
+      expectParts: run.parts.map((pt) => ({ sku: pt.sku, perKit: pt.perKit })) });
+    if (!asm.done) return { done: false, continue: !!asm.continue, status: asm.status, message: (ind.changed ? ind.changed + " " : "") + asm.message, assemble: asm, breakdowns };
+  }
+  // 4. The listing's recipe: qty produced × the FBA SKU.
+  if (!(await readRec("divkit", itemId))) {
+    const r = await combineDivideKit(env, run, itemId, tag);
+    if (r) return r;
+  }
+  // 5. The 1 listing broken down into qty produced × the FBA SKU, into the To bin.
+  const fba = run.fba, N = run.boxes;
+  const dKey = mixKey(itemId, "divide");
+  const rec = await readRec("disrec", dKey);
+  if (rec) {
+    const wNow = await binQtyOf(env, W, bBin), fNow = await binQtyOf(env, fba, toBin);
+    if (!(rec.wBefore - wNow >= 1 && fNow - rec.fBefore >= N))
+      return { done: false, continue: true, status: "waiting", message: `Waiting for Sellercloud to show ${W} broken down into ${N} × ${fba} in bin ${toBin} (shows ${wNow} ${W} in bin ${bBin}, ${fNow} ${fba} in bin ${toBin}).` };
+  } else {
+    if (await isLocked("disassembled", dKey))
+      return { done: false, status: "no break-down record", message: `${W} was sent to be divided without a record, so I stopped. Check Sellercloud, then clear and run again.` };
+    if (run.fbaKit) {
+      const indF = await ensureIndependent(env, fba, tag);
+      if (!indF.ok) return { done: false, status: indF.critical ? "kit not put back" : "kit not independent", message: indF.error };
+    }
+    const before = { w: await binQtyOf(env, W, bBin), f: await binQtyOf(env, fba, toBin) };
+    if (before.w < 1) return { done: false, continue: true, status: "waiting", message: `Waiting for Sellercloud to show the 1 ${W} back in bin ${bBin} before dividing it.` };
+    await putRec("disrec", dKey, { qty: 1, into: fba, units: N, fromBin: bBin, toBin, wBefore: before.w, fBefore: before.f, at: Date.now() });
+    await lock("disassembled", dKey, 0);
+    await lock("disassembled", itemId, 0);
+    let err = null;
+    try {
+      await soapCall(env, SOAP_DISASSEMBLE,
+        `<KitParentProductID>${xmlEsc(W)}</KitParentProductID>` +
+        `<QtyToDisAssemble>1</QtyToDisAssemble>` +
+        `<DisAssembleIntoWarehouseID>${assembleWarehouse(env)}</DisAssembleIntoWarehouseID>` +
+        `<DestinationBinName>${xmlEsc(toBin)}</DestinationBinName>` +
+        `<OriginalBinName>${xmlEsc(bBin)}</OriginalBinName>` +
+        (await expiryXml(env, SOAP_DISASSEMBLE)));
+    } catch (e) { err = e.message || String(e); }
+    let after, moved = false, nothing = true;
+    for (let i = 0; i < 16; i++) {
+      after = { w: await binQtyOf(env, W, bBin), f: await binQtyOf(env, fba, toBin) };
+      moved = before.w - after.w === 1 && after.f - before.f === N;
+      nothing = before.w === after.w && before.f === after.f;
+      if (moved || (err && i >= 1) || timeUp()) break;
+      await sleep(4000);
+    }
+    if (!moved) return { done: false, continue: !(nothing && err), status: nothing && err ? "divide failed" : "divide not confirmed",
+      message: nothing && err ? `${W} wasn't divided into ${fba}. ${err}` : `Sellercloud hasn't shown ${W} divided into ${N} × ${fba} in bin ${toBin} yet. Carrying on from this run's records once it does.` };
+  }
+  const restored = await restoreAll(env, [W, fba], tag);
+  const total = run.parts.reduce((t, pt) => t + (pt.units || 0), 0);
+  return { done: true, status: "assembled", parts: run.parts, breakdowns,
+    message: `Put ${run.parts.length} parts (${total.toLocaleString("en-US")} units, everything on the card) together into 1 × ${W} in bin ${bBin}, then divided it into ${N} × ${fba} in bin ${toBin}.${restored}` };
+}
+// Step 4 of a combine run: the warehouse listing's recipe swapped to qty produced × the FBA SKU, the same way as any
+// recipe swap (its stock taken out of its Skustack bins, the import sent with overwrite, the same stock put back).
+// null once done (record "divkit"), else the produce reply for this call.
+async function combineDivideKit(env, run, itemId, tag) {
+  const W = run.final, want = [{ sku: run.fba, perKit: run.boxes }];
+  const state = {}, body = { itemId, final: W };
+  const exact = (got) => got.length === 1 && got[0].sku.toLowerCase() === run.fba.toLowerCase() && got[0].perKit === run.boxes;
+  const cur = await kitRecipe(env, W);
+  const job = await recGet("kitjob", W, body);
+  let r;
+  if (exact(cur)) { if (job) await recDel("kitjob", W, state); r = { saved: true }; }
+  else if (job) {
+    const j = job.jobId ? await kitJob(env, job.jobId).catch(() => ({})) : {};
+    if (j.error) { await recDel("kitjob", W, state); r = { saved: false, error: `Changing ${W}'s recipe to ${run.boxes} × ${run.fba}: Sellercloud said: ${String(j.error).slice(0, 300)}` }; }
+    else if (Date.now() - (job.at || 0) < KIT_WAIT_MS) r = { saved: false, continue: true, message: `Waiting for Sellercloud to show ${W}'s new recipe (${run.boxes} × ${run.fba}).` };
+    else {
+      const sw = job.swap ? await swapFinish(env, W, want, job, state, tag) : null;
+      if (sw) r = sw;
+      else { await recDel("kitjob", W, state); r = { saved: false, error: `Sellercloud shows ${W}'s recipe as ${swapText(cur) || "no parts"}, not ${run.boxes} ${run.fba}, after the swap. ${W} wasn't divided. Check its Kit tab, then press Run again.` }; }
+    }
+  } else {
+    const z = await emptyFinalForKit(env, W, body, state, (x) => x, null, tag, true);
+    if (z) r = z;
+    else {
+      const sent = await sendKitRows(env, [{ kit: W, part: run.fba, perKit: run.boxes }], true);
+      if (sent.error) r = { saved: false, error: `Changing ${W}'s recipe to ${run.boxes} × ${run.fba}: ${sent.error} ${W} wasn't divided.` };
+      else {
+        await swapOutSent(W, body, state);
+        await recSet("kitjob", W, { jobId: sent.jobId, at: Date.now(), parts: want, overwrite: true, swap: true }, state);
+        r = { saved: false, continue: true, message: `Sent ${W}'s new recipe (${run.boxes} × ${run.fba}) to Sellercloud. Waiting for it to show.` };
+      }
+    }
+  }
+  // Whatever was taken out goes back once the import is no longer waiting (or at once when this call stopped).
+  r = await settleOneOut(env, body, W, r, null);
+  if (r.saved && !r.error && !(await recGet("swapsk", W, body))) { await putRec("divkit", itemId, { at: Date.now(), recipe: want }); return null; }
+  if (r.error) return { done: false, status: r.critical ? "kit not put back" : "divide recipe failed", message: r.error };
+  return { done: false, continue: true, status: "dividing", message: r.message || `Changing ${W}'s recipe.` };
+}
+
 // ---- Background kit runs (Shragy, Nov 19: "i want to be able to close a kit while its assembling and move on to the
 // next ... it shold show exectly whats happening"). The Hub hands a kit to the worker once (POST /assemble/job) and
 // can close the pop-up; a Durable Object (JobQueue, binding JOBS) keeps every job and drives it with its alarm, one
@@ -3931,8 +4266,11 @@ function jobLabel(s, plan) {
     case "put back source": return `Putting ${src} back`;
     case "final kit": return s.state === "to change" ? `Changing ${fin}'s recipe` : s.state === "to swap" ? `Swapping ${fin}'s recipe` : `Setting ${fin}'s recipe`;
     case "disassemble": return `Breaking down ${src}`;
-    case "assemble": return plan.split ? `Assembling ${s.qty} × ${fin} into bin ${s.toBin}` : `Assembling ${plan.produced} × ${fin}`;
+    case "assemble": return plan.combine ? `Putting everything together into 1 × ${fin}` : plan.split ? `Assembling ${s.qty} × ${fin} into bin ${s.toBin}` : `Assembling ${plan.produced} × ${fin}`;
     case "empty leftover": return `Removing leftover ${s.sku || "0.1"}`;
+    case "break pack": return `Breaking ${s.sku} into single pieces`;
+    case "divide kit": return `Setting ${fin}'s recipe to ${plan.produced} × ${plan.fba?.sku || "the FBA SKU"}`;
+    case "divide": return `Dividing ${fin} into ${plan.produced} × ${plan.fba?.sku || "the FBA SKU"}`;
     default: return s.step;
   }
 }
@@ -3940,7 +4278,7 @@ function jobLabel(s, plan) {
 function jobStepsFrom(plan) {
   const out = [];
   for (const s of plan.steps) {
-    if (["0.1 product", "source kit", "final kit", "disassemble"].includes(s.step) && s.action === "skip") continue;
+    if (["0.1 product", "source kit", "final kit", "disassemble", "break pack", "divide kit", "divide"].includes(s.step) && s.action === "skip") continue;
     if (s.step === "empty leftover" && !(s.qty > 0)) continue;
     const keySku = planStepSku(s, plan);
     out.push({ key: jobStepKey(s.step, keySku), keySku, step: s.step, phase: SETUP_STEPS.has(s.step) ? "setup" : "produce",
@@ -3948,7 +4286,10 @@ function jobStepsFrom(plan) {
       ...(s.outKey ? { outKey: s.outKey } : {}) });
   }
   // In the order they run: all setup (the final's recipe included) before any break-down.
-  return [...out.filter((x) => x.phase === "setup"), ...out.filter((x) => x.phase === "produce")];
+  const produce = out.filter((x) => x.phase === "produce");
+  // A combine run breaks every pack down before the weighed products (the order it runs in).
+  if (plan.combine) produce.sort((a, b) => (a.step === "break pack" ? 0 : 1) - (b.step === "break pack" ? 0 : 1));
+  return [...out.filter((x) => x.phase === "setup"), ...produce];
 }
 // Setup steps that a fresh plan shows in place (or gone) are done. Emptying and putting back are done once the kit
 // is (a plan only comes back when no source is still emptied).
@@ -3968,6 +4309,12 @@ async function jobMarkFromRecords(job) {
     if (st.step === "disassemble") {
       const rec = job.mode === "mix" ? await readRec("disrec", mixKey(itemId, st.keySku)) : await readRec("disrec", itemId);
       if (rec) st.status = "done";
+    } else if (st.step === "break pack") {
+      if (await readRec("disrec", mixKey(itemId, "pack:" + st.keySku))) st.status = "done";
+    } else if (st.step === "divide kit") {
+      if (await readRec("divkit", itemId)) st.status = "done";
+    } else if (st.step === "divide") {
+      if (await readRec("disrec", mixKey(itemId, "divide"))) st.status = "done";
     } else if (st.step === "assemble") {
       const hit = await durable.match(doneKey(st.outKey || itemId));
       if (hit) { let rec = null; try { rec = JSON.parse(await hit.text()); } catch {} if (rec && rec.confirmed !== false && !rec.recipeUsed) st.status = "done"; }
@@ -4162,7 +4509,7 @@ export class JobQueue {
         const job = { id: "j" + now.toString(36) + Math.random().toString(36).slice(2, 7), itemId, body: body.body, mode: body.mode, final: body.final,
           sources: body.sources, fromBin: body.fromBin, toBin: body.toBin, produced: body.produced, startedBy: body.startedBy || null,
           steps: body.steps, phase: body.steps.some((s) => s.phase === "setup") ? "setup" : "produce", state: "queued", createdAt: now, updatedAt: now, nextAt: now,
-          ...(body.outputs ? { outputs: body.outputs, itemIds: ids, finals: body.finals } : {}) };
+          ...(body.outputs ? { outputs: body.outputs, itemIds: ids, finals: body.finals } : Array.isArray(body.finals) ? { finals: body.finals } : {}) };
         await this.save(job);
         for (const id of ids) await this.storage.put(jobItemKey(id), job.id);
         await this.refreshWaiting(await this.all());
@@ -4291,6 +4638,8 @@ async function startJob(env, body) {
     itemId, body: clean, mode: mix ? "mix" : "single", final: plan.final?.sku || String(body.final || ""),
     sources: mix ? listParam(body.sources) : [String(body.source || "").trim()], fromBin, toBin, produced: plan.produced,
     startedBy: body.userId || body.startedBy || null, steps,
+    // A combine run also changes the FBA SKU, so another kit run on it waits.
+    ...(plan.combine && plan.fba?.sku ? { finals: [plan.final.sku, plan.fba.sku] } : {}),
   });
   if (r.status !== 200) throw Object.assign(new HttpError(r.status, r.error || "Couldn't start the run."), { job: r.job });
   return { job: r.job, existing: !!r.existing };
@@ -5531,7 +5880,7 @@ async function handle(request, env) {
       const mixQ = { sources: srcs.length > 1 ? srcs : srcs[0] || "", types: g("types"), maxDiffPct: g("maxDiffPct") };
       if (isMix(mixQ)) {
         const plan = await mixPlan(env, await withMixRun({ ...mixQ, final: g("final"), fromBin: g("fromBin"), produced: g("produced"),
-          finalSize: g("finalSize"), itemId: g("itemId"), asIs: g("asIs"), asIsPer: g("asIsPer") }));
+          finalSize: g("finalSize"), itemId: g("itemId"), asIs: g("asIs"), asIsPer: g("asIsPer"), combine: g("combine"), divideInto: g("divideInto"), toBin: g("toBin") }));
         plan.savedStepsWork = await cacheWorks();
         plan.features = SPLIT_FEATURES;
         return json(plan);
