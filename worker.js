@@ -3711,10 +3711,43 @@ async function mixPlan(env, q) {
     };
     const kitCache = new Map();
     const kitOf = async (sku) => { const k = sku.toLowerCase(); if (!kitCache.has(k)) kitCache.set(k, await defOf(sku).catch(() => null)); return kitCache.get(k); };
-    const notKit = new Set();
+    const notKit = new Set(), bagSet = new Set(), bagSteps = [];
+    // Dec 31 (Shragy: the Airheads bags from the displays, "Break them down too"): a bag that comes out of a pack follows
+    // the same default as a card product. Weighed (bulk, or 8 oz or more): its 0.1 product, the bag set up as a kit of it
+    // (stock out and back as usual), broken down in the From bin like a box, its 0.1 units into the listing.
+    const weighedBag = async (sku, units, from, level, def) => {
+      const k = sku.toLowerCase(), b = await mixBridge(env, sku, def), kind = sourceKind(sku, def.name);
+      let unitsPer = kind.unitsPer;
+      if (b.kitBridge) {
+        if (unitsPer != null && unitsPer !== b.kitBridge.perKit && !packTotalAgrees(`${sku} ${def.name || ""}`, unitsPer, b.kitBridge.perKit))
+          problems.push(`${sku} (out of ${from}) is a kit of ${b.kitBridge.perKit} × ${b.kitBridge.sku} in Sellercloud (${b.kitBridge.perKit / 10} oz), but its name says ${kind.size} (${unitsPer} units). Check which is right.`);
+        unitsPer = b.kitBridge.perKit;
+      }
+      if (b.problem || !b.bridge || !(unitsPer > 0)) {
+        problems.push(`${units.toLocaleString("en-US")} ${sku} come out of ${from} and are weighed, but ${b.problem || "its size isn't clear from its name"} Keep them whole, or fix it in Sellercloud.`);
+        add(sku, units, from, true); return;
+      }
+      innerPacks.push({ sku, units, from, level, rebreak: true, weighed: true, bridge: b.bridge.sku, parts: [{ sku: b.bridge.sku, perKit: unitsPer, units: units * unitsPer }] });
+      add(b.bridge.sku, units * unitsPer, sku, false);
+      if (bagSet.has(k)) return;
+      bagSet.add(k);
+      bagSteps.push({ step: "0.1 product", sku, state: b.state, bridgeSku: b.bridge.sku, name: b.bridge.name ?? null,
+        summary: b.state === "to create" ? `Create ${b.bridge.sku}.` : `${sku}'s 0.1 product is ${b.bridge.sku}.` });
+      let stock = null;
+      if (!b.kitBridge) {
+        stock = await sourceStock(env, sku);
+        if (stock.problem) problems.push(stock.problem);
+        else { const [take] = sourceStockSteps(env, sku, stock); if (take) bagSteps.push(take); }
+      }
+      bagSteps.push({ step: "source kit", sku, state: b.kitBridge ? "ready" : "to set", current: def.components || [], want: { sku: b.bridge.sku, perKit: unitsPer },
+        summary: b.kitBridge ? `${sku} is a kit of ${b.kitBridge.perKit} × ${b.kitBridge.sku}.` : `Set ${sku} as a kit of ${unitsPer} × ${b.bridge.sku}.` });
+      if (stock && !stock.problem) { const [, back] = sourceStockSteps(env, sku, stock); if (back) bagSteps.push(back); }
+    };
     // One unit of a pack's part: a box (a kit of other products) is broken down too, then its parts, up to 4 levels.
     const expand = async (sku, units, from, level) => {
       const k = sku.toLowerCase(), def = await kitOf(sku), comps = (def?.exists && def.components) || [];
+      // A weighed bag (no piece count in its name) goes to 0.1 like the card's own bags. A "12ct" box that isn't a kit is a box of pieces, not a bag.
+      if (def?.exists && !keepWhole.has(k) && combineDefault(sku, def) === null && (comps.length || packCount(`${sku} ${def.name || ""}`) <= 1)) return weighedBag(sku, units, from, level, def);
       const box = comps.length > 0 && !comps.some((c) => isBridgeName(c.sku) || isBridgeName(c.name));
       if (box && level <= 4) {
         const brk = !keepWhole.has(k);
@@ -3740,8 +3773,9 @@ async function mixPlan(env, q) {
     // Shown right after the card's own packs, where the run does them (before the weighed products).
     let at = steps.reduce((i, st, n) => (st.step === "break pack" ? n + 1 : i), -1);
     if (at < 0) at = steps.findIndex((st) => st.step === "disassemble" || st.step === "final kit"); if (at < 0) at = steps.length;
+    for (const st of bagSteps) steps.splice(at++, 0, st);
     for (const e of [...innerMap.values()].sort((a, b) => a.level - b.level)) steps.splice(at++, 0, { step: "break pack", inner: true, sku: e.sku, qty: e.units, from: e.from.join(", "), into: fromBin || null,
-      parts: e.parts.map((c) => ({ sku: c.sku, perKit: c.perKit, units: e.units * c.perKit })), done: !!(run && q.mixInner?.[e.sku.toLowerCase()]),
+      parts: e.parts.map((c) => ({ sku: c.sku, perKit: c.perKit, units: e.units * c.perKit })), done: !!(run && q.mixInner?.[e.sku.toLowerCase()]), ...(e.weighed ? { weighed: true } : {}),
       summary: `${q.mixInner?.[e.sku.toLowerCase()] ? "Broke" : "Break"} down the ${e.units.toLocaleString("en-US")} ${e.sku} that come out of ${e.from.join(", ")} into ${e.parts.map((c) => `${(e.units * c.perKit).toLocaleString("en-US")} ${c.sku}`).join(" + ")}.` });
     for (const e of pm.values()) {
       const sp = savedPer.get(e.sku.toLowerCase()), units = sp ? sp.units : e.units;
@@ -3820,7 +3854,15 @@ async function mixSetupStep(env, body) {
     });
     if (cz) return cz;
   }
-  const plan = await mixPlan(env, body);
+  let plan = await mixPlan(env, body);
+  // Bags that come out of packs (combine runs): one emptied for its kit is finished first too.
+  for (const ip of plan.innerPacks || []) if (ip.weighed && !skus.some((x) => x.toLowerCase() === ip.sku.toLowerCase())) {
+    const cz = await continueZeroed(env, ip.sku, body, state, reply, tag, async () => {
+      const p2 = await mixPlan(env, body);
+      return p2.steps.find((x) => x.step === "source kit" && x.sku.toLowerCase() === ip.sku.toLowerCase())?.want || null;
+    });
+    if (cz) return cz;
+  }
   const blocking = plan.problems.filter((p) => !/^Bin .* has no |^Pick the From bin|aren't enough for|^At most \d+ kit/.test(p));
   if (blocking.length) return reply({ saved: false, error: blocking.join(" "), plan });
   if (plan.unknownTypes.length) return reply({ saved: false, error: `Pick bulk by lb or oz for ${plan.unknownTypes.join(", ")} first.`, plan });
@@ -3860,8 +3902,7 @@ async function mixSetupStep(env, body) {
   // 1. A missing 0.1 product.
   const b = plan.steps.find((x) => x.step === "0.1 product" && x.action === "create");
   if (b) {
-    const src = plan.sources.find((x) => x.sku === b.sku);
-    const type = src ? (await kitDefinition(env, src.sku)).productType : null;
+    const type = (await kitDefinition(env, b.sku)).productType || null;
     if (!type) return reply({ saved: false, error: `Couldn't tell ${b.sku}'s product type, so I didn't create its 0.1 product.`, plan });
     if (!(await findProduct(env, b.bridgeSku))) {
       if (await isLocked("creating", b.bridgeSku)) return reply({ saved: false, continue: true, message: `Waiting for Sellercloud to show ${b.bridgeSku}.`, plan });
@@ -4085,12 +4126,15 @@ async function combineProduce(env, body) {
     if (notReady.length) throw new HttpError(409, "Set up the 0.1 products and kits first.");
     if (!plan.ok) throw new HttpError(409, [...plan.problems, ...(plan.unknownTypes.length ? [`Pick bulk by lb or oz for ${plan.unknownTypes.join(", ")}.`] : [])].join(" "));
     if (!plan.fba?.sku) throw new HttpError(409, "Pick the FBA final SKU to divide into.");
+    // A bag that came out of a pack and was emptied for its kit must be back first.
+    for (const ip of plan.innerPacks || []) if (ip.weighed && await durable.match(lockKey("zeroed", ip.sku)))
+      return { done: false, status: "failed", message: `${ip.sku} was emptied for its kit setup and not put back yet. Press Run on the setup again first.` };
     // Packs that hold another card pack break down first (outer before inner).
     const packSrc = plan.sources.filter((x) => x.pack), packSet = new Set(packSrc.map((x) => x.sku.toLowerCase()));
     const outer = (x) => x.components.some((c) => packSet.has(c.sku.toLowerCase())) ? 0 : 1;
     const inner = new Map();
     for (const ip of plan.innerPacks || []) if (ip.rebreak) {
-      const e = inner.get(ip.sku.toLowerCase()) || { sku: ip.sku, qty: 0, level: ip.level, parts: ip.parts.map((c) => ({ sku: c.sku, perKit: c.perKit })), from: [] };
+      const e = inner.get(ip.sku.toLowerCase()) || { sku: ip.sku, qty: 0, level: ip.level, parts: ip.parts.map((c) => ({ sku: c.sku, perKit: c.perKit })), from: [], ...(ip.weighed ? { weighed: true } : {}) };
       e.qty += ip.units; e.level = Math.max(e.level, ip.level); if (!e.from.includes(ip.from)) e.from.push(ip.from); inner.set(ip.sku.toLowerCase(), e);
     }
     run = { combine: true, produced: 1, boxes: plan.produced, fba: plan.fba.sku, fbaKit: !!plan.fba.isKit, final: plan.final.sku, at: Date.now(), bridgeBin: plan.bridgeBin,
@@ -4107,6 +4151,11 @@ async function combineProduce(env, body) {
       await lock("disassembled", k, 0);
       const base = mixKey(itemId, "base:" + x.bridge);
       if (!(await readRec("brbase", base))) await putRec("brbase", base, { qty: 0, recovered: true, at: Date.now() });
+    }
+    // Bags out of packs broken to 0.1: what the bin held of each 0.1 product before this run (read before any of them).
+    for (const x of run.inner) if (x.weighed) for (const c of x.parts) {
+      const base = mixKey(itemId, "base:" + c.sku);
+      if (!(await readRec("brbase", base))) await putRec("brbase", base, { qty: await binQtyOf(env, c.sku, fromBin), at: Date.now() });
     }
     await putRec("mixrun", itemId, run);
   }
@@ -4400,7 +4449,7 @@ function jobLabel(s, plan) {
     case "disassemble": return `Breaking down ${src}`;
     case "assemble": return plan.combine ? `Putting everything together into 1 × ${fin}` : plan.split ? `Assembling ${s.qty} × ${fin} into bin ${s.toBin}` : `Assembling ${plan.produced} × ${fin}`;
     case "empty leftover": return `Removing leftover ${s.sku || "0.1"}`;
-    case "break pack": return s.inner ? `Breaking the ${s.sku} from ${s.from} into single pieces` : `Breaking ${s.sku} into single pieces`;
+    case "break pack": return s.inner ? (s.weighed ? `Breaking the ${s.sku} from ${s.from} into 0.1 oz` : `Breaking the ${s.sku} from ${s.from} into single pieces`) : `Breaking ${s.sku} into single pieces`;
     case "divide kit": return `Setting ${fin}'s recipe to ${plan.produced} × ${plan.fba?.sku || "the FBA SKU"}`;
     case "divide": return `Dividing ${fin} into ${plan.produced} × ${plan.fba?.sku || "the FBA SKU"}`;
     default: return s.step;
