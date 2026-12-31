@@ -2953,7 +2953,7 @@ async function withRunPer(body) {
 // removed once at the end. One run, one set of records under the main card; every card of the run is locked to it.
 // Only through the background run (POST /assemble/job); /assemble/plan shows it.
 const SPLIT_MAX = 6;
-const SPLIT_FEATURES = { splitOutputs: true, maxOutputs: SPLIT_MAX, asIs: true, asIsPer: true, asIsSplit: true, asIsMix: true, asIsMixSplit: true, combine: true };
+const SPLIT_FEATURES = { splitOutputs: true, maxOutputs: SPLIT_MAX, asIs: true, asIsPer: true, asIsSplit: true, asIsMix: true, asIsMixSplit: true, combine: true, combineResume: true };
 // The run's outputs, checked and in a fixed form, or null when the body has none.
 function splitOutputs(env, body) {
   let raw = body?.outputs;
@@ -3332,6 +3332,8 @@ function combineDefault(sku, src) {
 }
 // What one unit of a source weighs: { type: "lb"|"oz"|"unknown", from, unitsPer (0.1 units in one), ozPer, size }.
 // Dec 31: "Assorted 0.6oz 50pk" is 50 pieces of 0.6oz = 30oz. True when the size times a pack count in the name is the kit's own total.
+// The pack count in a name ("20.3oz 12ct" -> 12, "50pk" -> 50), else 0.
+const packCount = (text) => { const m = [...String(text || "").matchAll(/\b(\d{1,4})\s*-?\s*(?:pk|packs?|ct|count|pcs?|pieces)\b/gi)].map((x) => Number(x[1])); return m.length ? Math.max(...m) : 0; };
 const packTotalAgrees = (text, unitsEach, perKit) => [...String(text || "").matchAll(/\b(\d{1,4})\s*-?\s*(?:pk|packs?|ct|count|pcs?|pieces)\b/gi)]
   .some((m) => Number(m[1]) > 1 && Math.abs(unitsEach * Number(m[1]) - perKit) < 0.001);
 function sourceKind(sku, name, given) {
@@ -3383,16 +3385,29 @@ async function withMixRun(q) {
   const itemId = String(q?.itemId || "").trim();
   if (!itemId || !RUN_KV) return q;
   const run = await readRec("mixrun", itemId);
-  if (!run) return q;
+  if (!run) {
+    // Dec 31: a 45/60 count run cleared before Clear kept its records. The pack break-downs' own records are still
+    // there (Clear never deleted them), so the next plan carries on from them instead of breaking anything again.
+    if (!isCombine(q)) return q;
+    const pack = {}, dis = {};
+    for (const sku of listParam(q.sources)) {
+      const p = await readRec("disrec", mixKey(itemId, "pack:" + sku)); if (p) pack[sku.toLowerCase()] = p;
+      const d = await readRec("disrec", mixKey(itemId, sku)); if (d) dis[sku.toLowerCase()] = d;
+    }
+    if (!Object.keys(pack).length && !Object.keys(dis).length) return q;
+    return { ...q, mixPack: pack, mixDis: dis, mixRecover: true };
+  }
   const dis = {};
   for (const s of run.sources || []) { const d = await readRec("disrec", mixKey(itemId, s.sku)); if (d) dis[s.sku.toLowerCase()] = d; }
   if (!run.combine) return { ...q, mixRun: run, mixDis: dis };
   // Combine runs: each pack's break-down, whether the warehouse listing was put together, and the divide.
   const pack = {};
   for (const p of run.packs || []) { const d = await readRec("disrec", mixKey(itemId, "pack:" + p.sku)); if (d) pack[p.sku.toLowerCase()] = d; }
+  const innerDone = {};
+  for (const p of run.inner || []) { const d = await readRec("disrec", mixKey(itemId, "inner:" + p.sku)); if (d) innerDone[p.sku.toLowerCase()] = d; }
   const asm = await durable.match(doneKey(itemId)).catch(() => null);
   let asmRec = null; try { asmRec = asm ? JSON.parse(await asm.text()) : null; } catch { asmRec = null; }
-  return { ...q, mixRun: run, mixDis: dis, mixPack: pack, mixAsm: !!(asmRec && asmRec.confirmed !== false && !asmRec.recipeUsed),
+  return { ...q, mixRun: run, mixDis: dis, mixPack: pack, mixInner: innerDone, mixAsm: !!(asmRec && asmRec.confirmed !== false && !asmRec.recipeUsed),
     mixDiv: { kit: !!(await readRec("divkit", itemId)), done: !!(await readRec("disrec", mixKey(itemId, "divide"))) } };
 }
 
@@ -3508,6 +3523,20 @@ async function mixPlan(env, q) {
   const maxPct = Math.max(1, Number(q.maxDiffPct) || Number(env.PRODUCE_MAX_DIFF_PCT || 10) || 10);
   const run = q.mixRun || null, dis = q.mixDis || {};
   const combine = isCombine(q), fba = String(q.divideInto || "").trim(), packDis = q.mixPack || {}, defaulted = new Set();
+  // Carrying on after a cleared run (no run record, break-down records found): what the done packs put in the bin is
+  // taken off each product's live bin count, so nothing is counted twice; weighed products already broken down are
+  // read from their 0.1 product in the bin.
+  const recovering = combine && !run && !!q.mixRecover;
+  const fromPacks = new Map();
+  if (recovering) for (const [pk, pd] of Object.entries(packDis)) for (const c of pd.parts || []) {
+    const k = c.sku.toLowerCase(), e = fromPacks.get(k) || { units: 0, from: [] };
+    e.units += (pd.qty || 0) * (c.perKit || 0); e.from.push(pd.sku || pk); fromPacks.set(k, e);
+  }
+  const packOut = (sku) => fromPacks.get(sku.toLowerCase())?.units || 0;
+  // A box that comes out of a pack (Shragy, Dec 31: displays "needs to be disassembled and then those boxes need to be
+  // disassembled") is broken down too, level by level, down to single pieces. keepWhole: boxes the card keeps whole.
+  const keepWhole = new Set(listParam(q.keepWhole).map((x) => x.toLowerCase()));
+  const recovered = { packs: [], weighed: [], pieces: [] };
   // A piece product stays in the From bin, so with one in the mix the weighed products break down into the From bin
   // too and the one assembly runs from there (an assembly takes all its parts from one bin).
   const isPiece = (sku) => /^(piece|pieces|pc|pcs)$/i.test(types[sku.toLowerCase()] || "");
@@ -3556,10 +3585,14 @@ async function mixPlan(env, q) {
       if (!comps.length) problems.push(`${sku} isn't a kit in Sellercloud, so it can't be broken into single pieces. Pick piece, lb or oz for it.`);
       else if (comps.some((c) => isBridgeName(c.sku) || isBridgeName(c.name))) problems.push(`${sku} is a kit of its 0.1 product. Pick lb or oz to weigh it instead.`);
       const pd = packDis[sku.toLowerCase()], rq = run?.packs?.find((x) => x.sku.toLowerCase() === sku.toLowerCase());
-      let binQty = pd ? pd.qty : rq ? rq.qty : null;
-      if (binQty == null && fromBin) binQty = ((await binsOf(sku)).bins.find((x) => x.bin.toLowerCase() === fromBin.toLowerCase()) || {}).qty || 0;
-      if (fromBin && !pd && !rq && !(binQty > 0)) problems.push(`Bin ${fromBin} has no ${sku}.`);
-      const parts = comps.map((c) => ({ sku: c.sku, name: c.name, perKit: c.perKit, units: binQty != null ? binQty * c.perKit : null }));
+      let binQty = pd ? pd.qty : rq ? rq.qty : null, live = null;
+      if (binQty == null && fromBin) { live = ((await binsOf(sku)).bins.find((x) => x.bin.toLowerCase() === fromBin.toLowerCase()) || {}).qty || 0; binQty = Math.max(0, live - packOut(sku)); }
+      if (fromBin && !pd && !rq && !(binQty > 0) && !(recovering && live > 0)) problems.push(`Bin ${fromBin} has no ${sku}.`);
+      if (recovering && !pd && live != null && live < packOut(sku)) problems.push(`Bin ${fromBin} shows ${live} ${sku}, fewer than the ${packOut(sku)} the packs already broken down put in. Check Sellercloud.`);
+      // A pack already broken down keeps the parts it was broken into (its own record).
+      const pparts = pd?.parts?.length ? pd.parts.map((c) => ({ sku: c.sku, name: comps.find((x) => x.sku.toLowerCase() === c.sku.toLowerCase())?.name || null, perKit: c.perKit })) : comps;
+      const parts = pparts.map((c) => ({ sku: c.sku, name: c.name, perKit: c.perKit, units: binQty != null ? binQty * c.perKit : null }));
+      if (recovering && pd) recovered.packs.push({ sku, qty: pd.qty, parts: parts.map((c) => ({ sku: c.sku, units: c.units })) });
       sources.push({ sku, name: src.name, exists: true, type: "pack", typeFrom: defaulted.has(sku.toLowerCase()) ? "default" : "picked", size: null, unitsPer: null,
         bridge: null, bridgeState: "not needed (pack)", binQty, units: binQty, weightOz: null, brokenDown: !!pd, pack: true, components: parts });
       steps.push({ step: "break pack", sku, qty: binQty, from: sku, into: fromBin || null, parts, done: !!pd,
@@ -3574,7 +3607,12 @@ async function mixPlan(env, q) {
       if (sp) binQty = sp.units;
       else if (pq != null) binQty = pq;
       else if (fromBin) binQty = ((await binsOf(sku)).bins.find((x) => x.bin.toLowerCase() === fromBin.toLowerCase()) || {}).qty || 0;
-      if (fromBin && !sp && pq == null && !(binQty > 0)) problems.push(`Bin ${fromBin} has no ${sku}.`);
+      if (recovering && pq == null && packOut(sku) > 0 && binQty != null) {
+        // Loose pieces only: what the done packs put in comes in through those packs.
+        if (binQty < packOut(sku)) problems.push(`Bin ${fromBin} shows ${binQty} ${sku}, fewer than the ${packOut(sku)} the packs already broken down put in. Check Sellercloud.`);
+        recovered.pieces.push({ sku, inBin: binQty, fromPacks: packOut(sku), loose: Math.max(0, binQty - packOut(sku)) });
+        binQty = Math.max(0, binQty - packOut(sku));
+      } else if (fromBin && !sp && pq == null && !(binQty > 0)) problems.push(`Bin ${fromBin} has no ${sku}.`);
       sources.push({ sku, name: src.name, exists: true, type: "piece", typeFrom: defaulted.has(sku.toLowerCase()) ? "default" : "picked", size: null, unitsPer: 1, bridge: null,
         bridgeState: "not needed (piece)", binQty, units: binQty, weightOz: null, brokenDown: false, piece: true });
       continue;
@@ -3595,14 +3633,25 @@ async function mixPlan(env, q) {
       problems.push(kind.needSize ? `Size not clear for ${sku}. Enter its size in oz.` : `Type not clear for ${sku}: pick bulk by lb or oz.`);
     }
     // This run's units: its saved break-down once it has run, else what's in the From bin now.
-    const d = dis[sku.toLowerCase()];
+    let d = dis[sku.toLowerCase()];
     let binQty = null;
     if (fromBin) binQty = ((await binsOf(sku)).bins.find((x) => x.bin.toLowerCase() === fromBin.toLowerCase()) || {}).qty || 0;
+    if (recovering && !d && binQty != null) binQty = Math.max(0, binQty - packOut(sku));
+    if (recovering && !d && !(binQty > 0) && b.bridge && unitsPer > 0) {
+      // Broken down by the cleared run (its record went with the clear): its 0.1 units are in the bin now. Read
+      // them there; a 0.1 product two products share is counted once.
+      const claimed = recovered.weighed.filter((x) => x.bridge.toLowerCase() === b.bridge.sku.toLowerCase()).reduce((t, x) => t + x.units, 0);
+      const inBin = Math.max(0, (await binQtyOf(env, b.bridge.sku, bBin)) - claimed);
+      if (inBin > 0) {
+        d = { qty: round3(inBin / unitsPer), units: inBin, bridge: b.bridge.sku, recovered: true };
+        recovered.weighed.push({ sku, bridge: b.bridge.sku, units: inBin, qty: d.qty, bin: bBin });
+      }
+    }
     if (fromBin && !d && !(binQty > 0)) problems.push(`Bin ${fromBin} has no ${sku}.`);
     const qty = d ? d.qty : binQty;
     const units = d ? d.units : qty != null && unitsPer != null ? qty * unitsPer : null;
     sources.push({ sku, name: src.name, exists: true, type, typeFrom: b.kitBridge && kind.type === "unknown" ? "kit" : kind.from, size: kind.size,
-      unitsPer, bridge: b.bridge, bridgeState: b.state, binQty: qty, units, weightOz: units != null ? round3(units / 10) : null, brokenDown: !!d });
+      unitsPer, bridge: b.bridge, bridgeState: b.state, binQty: qty, units, weightOz: units != null ? round3(units / 10) : null, brokenDown: !!d, ...(d?.recovered ? { recovered: true } : {}) });
 
     steps.push({ step: "0.1 product", sku, state: b.state, bridgeSku: b.bridge?.sku ?? null, name: b.bridge?.name ?? null,
       summary: b.bridge ? (b.state === "to create" ? `Create ${b.bridge.sku}.` : `${sku}'s 0.1 product is ${b.bridge.sku}.`) : null });
@@ -3618,7 +3667,7 @@ async function mixPlan(env, q) {
       summary: b.kitBridge ? `${sku} is a kit of ${b.kitBridge.perKit} × ${b.kitBridge.sku}.` : unitsPer != null && b.bridge ? `Set ${sku} as a kit of ${unitsPer} × ${b.bridge.sku}.` : null });
     if (stock && !stock.problem) { const [, back] = sourceStockSteps(env, sku, stock); if (back) steps.push(back); }
     steps.push(d
-      ? { step: "disassemble", sku, qty: d.qty, from: sku, unitsOut: d.units, into: bBin, done: true, summary: `Broke down ${d.qty} ${sku} into ${d.units} units of ${d.bridge} in bin ${bBin}.` }
+      ? { step: "disassemble", sku, qty: d.qty, from: sku, unitsOut: d.units, into: bBin, done: true, summary: d.recovered ? `Already broken down: ${d.units} units of ${d.bridge} in bin ${bBin}.` : `Broke down ${d.qty} ${sku} into ${d.units} units of ${d.bridge} in bin ${bBin}.` }
       : { step: "disassemble", sku, qty: binQty, from: sku, unitsOut: units, into: bBin,
           summary: binQty > 0 && units != null && b.bridge ? `Break down ${binQty} ${sku} from bin ${fromBin} into ${units} units of ${b.bridge.sku} in bin ${bBin}.` : null });
   }
@@ -3640,6 +3689,7 @@ async function mixPlan(env, q) {
     const e = byBridge.get(k) || { sku: x.bridge.sku, units: 0, sources: [] };
     e.units += x.units; e.sources.push(x.sku); byBridge.set(k, e);
   }
+  const innerPacks = [], notKitBoxes = [];
   const parts = combine ? [] : [...byBridge.values()].map((e) => {
     const sp = savedPer.get(e.sku.toLowerCase());
     const perKit = sp ? sp.perKit : Math.floor(e.units / produced);
@@ -3659,11 +3709,40 @@ async function mixPlan(env, q) {
       const k = sku.toLowerCase(), e = pm.get(k) || { sku, units: 0, sources: [], piece };
       e.units += units; if (!e.sources.includes(from)) e.sources.push(from); pm.set(k, e);
     };
+    const kitCache = new Map();
+    const kitOf = async (sku) => { const k = sku.toLowerCase(); if (!kitCache.has(k)) kitCache.set(k, await defOf(sku).catch(() => null)); return kitCache.get(k); };
+    const notKit = new Set();
+    // One unit of a pack's part: a box (a kit of other products) is broken down too, then its parts, up to 4 levels.
+    const expand = async (sku, units, from, level) => {
+      const k = sku.toLowerCase(), def = await kitOf(sku), comps = (def?.exists && def.components) || [];
+      const box = comps.length > 0 && !comps.some((c) => isBridgeName(c.sku) || isBridgeName(c.name));
+      if (box && level <= 4) {
+        const brk = !keepWhole.has(k);
+        innerPacks.push({ sku, units, from, level, rebreak: brk, parts: comps.map((c) => ({ sku: c.sku, perKit: c.perKit, units: units * c.perKit })) });
+        if (brk) { for (const c of comps) await expand(c.sku, units * c.perKit, sku, level + 1); return; }
+      } else if (!comps.length && !keepWhole.has(k) && !notKit.has(k) && packCount(`${sku} ${def?.name || ""}`) > 1) {
+        notKit.add(k); notKitBoxes.push({ sku, units, from, count: packCount(`${sku} ${def?.name || ""}`) });
+        problems.push(`${units.toLocaleString("en-US")} ${sku} come out of ${from}, and the name says it's a box of ${packCount(`${sku} ${def?.name || ""}`)}, but it isn't a kit in Sellercloud, so it can't be broken into single pieces. Set it up as a kit in Sellercloud, or keep it whole.`);
+      }
+      add(sku, units, from, true);
+    };
     for (const x of sources) {
       if (x.bridge && x.units != null) add(x.bridge.sku, x.units, x.sku, false);
       else if (x.piece && x.units != null) add(x.sku, x.units, x.sku, true);
-      else if (x.pack && x.units != null) for (const c of x.components) add(c.sku, c.units, x.sku, true);
+      else if (x.pack && x.units != null) for (const c of x.components) if (c.units > 0) await expand(c.sku, c.units, x.sku, 1);
     }
+    // Card packs broken down again where they came out of another pack (only when the card asks for it).
+    const innerMap = new Map();
+    for (const ip of innerPacks) if (ip.rebreak) {
+      const e = innerMap.get(ip.sku.toLowerCase()) || { ...ip, units: 0, from: [] };
+      e.units += ip.units; if (!e.from.includes(ip.from)) e.from.push(ip.from); e.level = Math.max(e.level, ip.level); innerMap.set(ip.sku.toLowerCase(), e);
+    }
+    // Shown right after the card's own packs, where the run does them (before the weighed products).
+    let at = steps.reduce((i, st, n) => (st.step === "break pack" ? n + 1 : i), -1);
+    if (at < 0) at = steps.findIndex((st) => st.step === "disassemble" || st.step === "final kit"); if (at < 0) at = steps.length;
+    for (const e of [...innerMap.values()].sort((a, b) => a.level - b.level)) steps.splice(at++, 0, { step: "break pack", inner: true, sku: e.sku, qty: e.units, from: e.from.join(", "), into: fromBin || null,
+      parts: e.parts.map((c) => ({ sku: c.sku, perKit: c.perKit, units: e.units * c.perKit })), done: !!(run && q.mixInner?.[e.sku.toLowerCase()]),
+      summary: `${q.mixInner?.[e.sku.toLowerCase()] ? "Broke" : "Break"} down the ${e.units.toLocaleString("en-US")} ${e.sku} that come out of ${e.from.join(", ")} into ${e.parts.map((c) => `${(e.units * c.perKit).toLocaleString("en-US")} ${c.sku}`).join(" + ")}.` });
     for (const e of pm.values()) {
       const sp = savedPer.get(e.sku.toLowerCase()), units = sp ? sp.units : e.units;
       parts.push({ sku: e.sku, sources: e.sources, units, perKit: units, leftover: 0, ...(e.piece ? { piece: true } : {}) });
@@ -3708,6 +3787,7 @@ async function mixPlan(env, q) {
   return { mode: "mix", source: null, sources, final: { sku: finalSku, name: final.name, size: finalSize }, parts, recipe: want,
     weight, unknownTypes, perFinal: null, fromBin: fromBin || null, bridgeBin: bBin, hasPiece, produced, steps, problems,
     ok: problems.length === 0 && unknownTypes.length === 0, assemblyOn: assembleOn(env), maxQty: assembleMax(env),
+    ...(combine ? { innerPacks, notKitBoxes, ...(recovering ? { recovered } : {}) } : {}),
     ...(combine ? { combine: true, fba: fbaDef?.exists ? { sku: fba, name: fbaDef.name, isKit: !!fbaDef.isKit } : fba ? { sku: fba, name: null, isKit: false } : null, boxes: produced } : {}) };
 }
 
@@ -4005,23 +4085,63 @@ async function combineProduce(env, body) {
     if (notReady.length) throw new HttpError(409, "Set up the 0.1 products and kits first.");
     if (!plan.ok) throw new HttpError(409, [...plan.problems, ...(plan.unknownTypes.length ? [`Pick bulk by lb or oz for ${plan.unknownTypes.join(", ")}.`] : [])].join(" "));
     if (!plan.fba?.sku) throw new HttpError(409, "Pick the FBA final SKU to divide into.");
+    // Packs that hold another card pack break down first (outer before inner).
+    const packSrc = plan.sources.filter((x) => x.pack), packSet = new Set(packSrc.map((x) => x.sku.toLowerCase()));
+    const outer = (x) => x.components.some((c) => packSet.has(c.sku.toLowerCase())) ? 0 : 1;
+    const inner = new Map();
+    for (const ip of plan.innerPacks || []) if (ip.rebreak) {
+      const e = inner.get(ip.sku.toLowerCase()) || { sku: ip.sku, qty: 0, level: ip.level, parts: ip.parts.map((c) => ({ sku: c.sku, perKit: c.perKit })), from: [] };
+      e.qty += ip.units; e.level = Math.max(e.level, ip.level); if (!e.from.includes(ip.from)) e.from.push(ip.from); inner.set(ip.sku.toLowerCase(), e);
+    }
     run = { combine: true, produced: 1, boxes: plan.produced, fba: plan.fba.sku, fbaKit: !!plan.fba.isKit, final: plan.final.sku, at: Date.now(), bridgeBin: plan.bridgeBin,
-      sources: plan.sources.filter((x) => x.bridge && !x.piece && !x.pack).map((x) => ({ sku: x.sku, bridge: x.bridge.sku, qty: x.binQty, unitsPer: x.unitsPer, units: x.units })),
-      packs: plan.sources.filter((x) => x.pack).map((x) => ({ sku: x.sku, qty: x.binQty, parts: x.components.map((c) => ({ sku: c.sku, perKit: c.perKit })) })),
+      ...(plan.recovered ? { recoveredAt: Date.now() } : {}),
+      sources: plan.sources.filter((x) => x.bridge && !x.piece && !x.pack).map((x) => ({ sku: x.sku, bridge: x.bridge.sku, qty: x.binQty, unitsPer: x.unitsPer, units: x.units, ...(x.recovered ? { recovered: true } : {}) })),
+      packs: [...packSrc].sort((a, b) => outer(a) - outer(b)).map((x) => ({ sku: x.sku, qty: x.binQty, parts: x.components.map((c) => ({ sku: c.sku, perKit: c.perKit })) })),
+      inner: [...inner.values()].sort((a, b) => a.level - b.level),
       pieceQty: Object.fromEntries(plan.sources.filter((x) => x.piece).map((x) => [x.sku.toLowerCase(), x.binQty])),
       parts: plan.parts.map((pt) => ({ sku: pt.sku, units: pt.units, perKit: pt.perKit, leftover: 0, sources: pt.sources, ...(pt.piece ? { piece: true } : {}) })) };
+    // Weighed products the cleared run already broke down: their record again, from the 0.1 units in the bin.
+    for (const x of run.sources) if (x.recovered) {
+      const k = mixKey(itemId, x.sku);
+      if (!(await readRec("disrec", k))) await putRec("disrec", k, { qty: x.qty, units: x.units, bridge: x.bridge, bin: run.bridgeBin, fromBin, recovered: true, confirmed: true, at: Date.now() });
+      await lock("disassembled", k, 0);
+      const base = mixKey(itemId, "base:" + x.bridge);
+      if (!(await readRec("brbase", base))) await putRec("brbase", base, { qty: 0, recovered: true, at: Date.now() });
+    }
     await putRec("mixrun", itemId, run);
   }
   const bBin = await realBin(env, run.bridgeBin || fromBin, "0.1");
   const breakdowns = [];
+  // Dec 31: a break-down is proven once (record marked confirmed). Never again from the bin count alone, because a
+  // later break-down can put more of the same product in the bin (a pack inside another pack).
+  const allRecs = async () => {
+    const keys = [...(run.packs || []).map((p) => "pack:" + p.sku), ...(run.inner || []).map((p) => "inner:" + p.sku), ...run.sources.map((x) => x.sku)];
+    const out = [];
+    for (const k of keys) { const r = await readRec("disrec", mixKey(itemId, k)); if (r) out.push(r); }
+    return out;
+  };
+  const proven = async (dKey, rec, srcNow, partsNow) => {
+    if (rec.confirmed) return true;
+    let why = null;
+    if (rec.srcBefore != null && rec.srcBefore - srcNow >= rec.qty) why = "bin";
+    else if (partsNow && rec.partsBefore && (rec.parts || []).length && rec.parts.every((c) => partsNow[c.sku] - (rec.partsBefore[c.sku] || 0) >= rec.qty * c.perKit)) why = "parts";
+    // A later break-down of this run was sent, and the run only moves on after this one showed.
+    else if ((await allRecs()).some((r) => r !== rec && (r.at || 0) > (rec.at || 0) && !r.failed)) why = "later";
+    if (!why) return false;
+    await putRec("disrec", dKey, { ...rec, confirmed: true, confirmedBy: why, confirmedAt: Date.now() });
+    return true;
+  };
   if (!assembled) {
     // 1. Packs into single pieces, inside the From bin.
-    for (const p of run.packs || []) {
-      const dKey = mixKey(itemId, "pack:" + p.sku);
+    for (const p of [...(run.packs || []), ...(run.inner || []).map((x) => ({ ...x, inner: true }))]) {
+      if (!(p.qty > 0)) continue;
+      const dKey = mixKey(itemId, (p.inner ? "inner:" : "pack:") + p.sku);
       const rec = await readRec("disrec", dKey);
       if (rec) {
-        const srcNow = await binQtyOf(env, p.sku, fromBin);
-        if (!(rec.srcBefore - srcNow >= rec.qty))
+        if (rec.confirmed) continue;
+        const srcNow = await binQtyOf(env, p.sku, fromBin), partsNow = {};
+        for (const c of rec.parts || []) partsNow[c.sku] = await binQtyOf(env, c.sku, fromBin);
+        if (!(await proven(dKey, rec, srcNow, partsNow)))
           return { done: false, continue: true, status: "waiting", message: `Sellercloud still shows ${srcNow} of ${p.sku} in bin ${fromBin} after breaking down ${rec.qty}. Waiting for it.`, breakdowns };
         continue;
       }
@@ -4054,6 +4174,8 @@ async function combineProduce(env, body) {
         await sleep(4000);
       }
       breakdowns.push({ sku: p.sku, qty: p.qty, pack: true, srcBefore: before.src, srcAfter: after.src, error: err });
+      if (moved) await putRec("disrec", dKey, { qty: p.qty, parts: p.parts, fromBin, srcBefore: before.src, partsBefore: before.parts, at: (await readRec("disrec", dKey))?.at || Date.now(), confirmed: true, confirmedBy: "seen", srcAfter: after.src });
+      else if (nothing && err) await putRec("disrec", dKey, { ...(await readRec("disrec", dKey)), failed: true, error: String(err).slice(0, 300) });
       if (!moved) return { done: false, continue: !(nothing && err), status: nothing && err ? "pack break-down failed" : "pack break-down not confirmed",
         message: nothing && err ? `${p.sku} not broken down. ${err}` : `Sellercloud hasn't shown ${p.sku} broken into single pieces in bin ${fromBin} yet. Carrying on from this run's records once it does.`, breakdowns };
     }
@@ -4062,8 +4184,9 @@ async function combineProduce(env, body) {
       const dKey = mixKey(itemId, s.sku);
       const rec = await readRec("disrec", dKey);
       if (rec) {
+        if (rec.confirmed) continue;
         const srcNow = await binQtyOf(env, s.sku, fromBin);
-        if (!(rec.srcBefore - srcNow >= rec.qty))
+        if (!(await proven(dKey, rec, srcNow, null)))
           return { done: false, continue: true, status: "waiting", message: `Sellercloud still shows ${srcNow} of ${s.sku} in bin ${fromBin} after the break-down of ${rec.qty}. Waiting for it.`, breakdowns };
         continue;
       }
@@ -4096,6 +4219,11 @@ async function combineProduce(env, body) {
         await sleep(4000);
       }
       breakdowns.push({ sku: s.sku, qty: s.qty, units: s.qty * s.unitsPer, srcBefore: before.src, srcAfter: after.src, bridgeBefore: before.br, bridgeAfter: after.br, error: err });
+      if (run.combine) {
+        const cur = await readRec("disrec", dKey);
+        if (moved) await putRec("disrec", dKey, { ...cur, confirmed: true, confirmedBy: "seen", srcAfter: after.src });
+        else if (nothing && err) await putRec("disrec", dKey, { ...cur, failed: true, error: String(err).slice(0, 300) });
+      }
       if (!moved) return { done: false, continue: !(nothing && err), status: nothing && err ? "disassemble failed" : "disassemble not confirmed",
         message: nothing && err ? `${s.sku} not broken down. ${err}` : `Sellercloud hasn't shown the break-down of ${s.sku} in bin ${bBin} yet. Carrying on from this run's records once it does.`, breakdowns };
     }
@@ -4256,6 +4384,7 @@ function planStepSku(s, plan) {
     case "0.1 product": return plan.mode === "mix" ? s.sku : src;
     case "empty source": case "put back source": case "source kit": case "disassemble": return s.sku || src;
     case "final kit": case "assemble": return s.sku || plan.final?.sku || "";
+    case "break pack": return s.inner ? `${s.sku} (inner)` : s.sku || "";
     default: return s.sku || "";
   }
 }
@@ -4271,7 +4400,7 @@ function jobLabel(s, plan) {
     case "disassemble": return `Breaking down ${src}`;
     case "assemble": return plan.combine ? `Putting everything together into 1 × ${fin}` : plan.split ? `Assembling ${s.qty} × ${fin} into bin ${s.toBin}` : `Assembling ${plan.produced} × ${fin}`;
     case "empty leftover": return `Removing leftover ${s.sku || "0.1"}`;
-    case "break pack": return `Breaking ${s.sku} into single pieces`;
+    case "break pack": return s.inner ? `Breaking the ${s.sku} from ${s.from} into single pieces` : `Breaking ${s.sku} into single pieces`;
     case "divide kit": return `Setting ${fin}'s recipe to ${plan.produced} × ${plan.fba?.sku || "the FBA SKU"}`;
     case "divide": return `Dividing ${fin} into ${plan.produced} × ${plan.fba?.sku || "the FBA SKU"}`;
     default: return s.step;
@@ -4311,9 +4440,11 @@ async function jobMarkFromRecords(job) {
     if (st.phase !== "produce" || st.status === "done") continue;
     if (st.step === "disassemble") {
       const rec = job.mode === "mix" ? await readRec("disrec", mixKey(itemId, st.keySku)) : await readRec("disrec", itemId);
-      if (rec) st.status = "done";
+      if (rec && !rec.failed) st.status = "done";
     } else if (st.step === "break pack") {
-      if (await readRec("disrec", mixKey(itemId, "pack:" + st.keySku))) st.status = "done";
+      const inner = / \(inner\)$/.test(st.keySku || "");
+      const r = await readRec("disrec", mixKey(itemId, inner ? "inner:" + st.keySku.replace(/ \(inner\)$/, "") : "pack:" + st.keySku));
+      if (r && !r.failed) st.status = "done";
     } else if (st.step === "divide kit") {
       if (await readRec("divkit", itemId)) st.status = "done";
     } else if (st.step === "divide") {
@@ -5883,7 +6014,7 @@ async function handle(request, env) {
       const mixQ = { sources: srcs.length > 1 ? srcs : srcs[0] || "", types: g("types"), maxDiffPct: g("maxDiffPct") };
       if (isMix(mixQ)) {
         const plan = await mixPlan(env, await withMixRun({ ...mixQ, final: g("final"), fromBin: g("fromBin"), produced: g("produced"),
-          finalSize: g("finalSize"), itemId: g("itemId"), asIs: g("asIs"), asIsPer: g("asIsPer"), combine: g("combine"), divideInto: g("divideInto"), toBin: g("toBin") }));
+          finalSize: g("finalSize"), itemId: g("itemId"), asIs: g("asIs"), asIsPer: g("asIsPer"), combine: g("combine"), divideInto: g("divideInto"), keepWhole: g("keepWhole"), toBin: g("toBin") }));
         plan.savedStepsWork = await cacheWorks();
         plan.features = SPLIT_FEATURES;
         return json(plan);
@@ -5939,6 +6070,20 @@ async function handle(request, env) {
       if (env.JOBS) {
         const a = await jobCall(env, "/active", { itemId });
         if (a.active) return json({ error: "This kit is still running in the background. Wait until it finishes or stops.", job: a.job }, 409);
+      }
+      // Dec 31 (60 count card): a 45/60 count run never forgets what it already broke down, put together or divided.
+      // Clear lets the next press carry on from those records; only a break-down Sellercloud refused outright (nothing
+      // moved) is cleared, so it can be sent again.
+      const cr = await readRec("mixrun", itemId);
+      if (cr?.combine) {
+        const dropped = [];
+        for (const k of [...(cr.packs || []).map((x) => "pack:" + x.sku), ...(cr.inner || []).map((x) => "inner:" + x.sku), ...(cr.sources || []).map((x) => x.sku), "divide"]) {
+          const r = await readRec("disrec", mixKey(itemId, k));
+          if (r?.failed) { await durable.delete(lockKey("disrec", mixKey(itemId, k))); await durable.delete(lockKey("disassembled", mixKey(itemId, k))); dropped.push(k.replace(/^(pack|inner):/, "")); }
+        }
+        if (env.JOBS) await jobCall(env, "/forget", { itemId }).catch(() => null);
+        return json({ cleared: true, itemId, combineKept: true,
+          message: `Kept everything this run already did in Sellercloud, so the next press carries on from there and nothing is broken down twice.${dropped.length ? ` Cleared ${dropped.join(", ")}, which Sellercloud refused, so it's sent again.` : ""}` });
       }
       const keys = [doneKey(itemId), doneKey(itemId + "#g1"), doneKey(itemId + "#g2"), doneKey(itemId + "#g3"),
         ...Array.from({ length: SPLIT_MAX }, (_, i) => doneKey(`${itemId}#o${i + 1}`)),
