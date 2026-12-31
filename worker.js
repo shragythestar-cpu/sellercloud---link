@@ -3331,6 +3331,9 @@ function combineDefault(sku, src) {
   return "piece";
 }
 // What one unit of a source weighs: { type: "lb"|"oz"|"unknown", from, unitsPer (0.1 units in one), ozPer, size }.
+// Dec 31: "Assorted 0.6oz 50pk" is 50 pieces of 0.6oz = 30oz. True when the size times a pack count in the name is the kit's own total.
+const packTotalAgrees = (text, unitsEach, perKit) => [...String(text || "").matchAll(/\b(\d{1,4})\s*-?\s*(?:pk|packs?|ct|count|pcs?|pieces)\b/gi)]
+  .some((m) => Number(m[1]) > 1 && Math.abs(unitsEach * Number(m[1]) - perKit) < 0.001);
 function sourceKind(sku, name, given) {
   const t = `${sku} ${name || ""}`;
   const named = sizeFromName(sku) || sizeFromName(name);
@@ -3582,7 +3585,7 @@ async function mixPlan(env, q) {
     // An existing kit of its 0.1 product says how many units one holds; a type picked or read from the name must agree.
     let unitsPer = kind.unitsPer, type = kind.type;
     if (b.kitBridge) {
-      if (unitsPer != null && unitsPer !== b.kitBridge.perKit)
+      if (unitsPer != null && unitsPer !== b.kitBridge.perKit && !(combine && packTotalAgrees(`${sku} ${src.name || ""}`, unitsPer, b.kitBridge.perKit)))
         problems.push(`${sku} is a kit of ${b.kitBridge.perKit} × ${b.kitBridge.sku} in Sellercloud (${b.kitBridge.perKit / 10} oz), but its ${kind.from === "picked" ? "picked type" : "name"} says ${kind.size} (${unitsPer} units). Check which is right.`);
       unitsPer = b.kitBridge.perKit;
       if (type === "unknown") type = "kit";
